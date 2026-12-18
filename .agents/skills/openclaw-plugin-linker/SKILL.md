@@ -14,7 +14,7 @@ Compile, link, and verify the `honeypotclaw` plugin in the local OpenClaw Gatewa
 3. Run:
    - `openclaw plugins install --link ~/projects/honeypotclaw`
    - `openclaw plugins inspect honeypotclaw`
-4. Remind the user to restart `openclaw gateway` in their Gateway terminal tab so the newly linked tools (`triage_ticket`, `get_threat_radar_html`) and `before_tool_call` hook load into the Control UI.
+4. Remind the user to restart `openclaw gateway` in their Gateway terminal tab so the newly linked tools (`triage_ticket`, `get_threat_radar_html`, `run_honeypot_demo`) and `before_tool_call` hook load into the Control UI.
 
 ## Constraints
 - Never edit `~/.openclaw/openclaw.json` directly to inject secrets.

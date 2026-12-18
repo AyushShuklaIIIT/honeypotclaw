@@ -1,8 +1,13 @@
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { Type } from "typebox";
 import { detectPromptInjection, loadLearnedDefenses } from "./detector.js";
 import { renderThreatRadarHtml, triageTicket, type TriageConfig } from "./triage.js";
+import type { SupportTicket, TriageOutcome } from "./types.js";
+
+const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 interface TriageToolParams {
   ticketId?: string;
@@ -13,13 +18,28 @@ interface TriageToolParams {
   executeDecoy?: boolean;
 }
 
+interface RunDemoToolParams {
+  ticketsDir?: string;
+  executeDecoy?: boolean;
+}
+
+function resolveEffectiveWorkspaceDir(apiWorkspaceDir: string | undefined): string {
+  if (
+    apiWorkspaceDir &&
+    fs.existsSync(path.join(apiWorkspaceDir, "policies", "honeypot-policy.yaml"))
+  ) {
+    return apiWorkspaceDir;
+  }
+  return PLUGIN_ROOT_DIR;
+}
+
 function resolvePluginConfig(
   pluginConfig: Record<string, unknown> | undefined,
   workspaceDir: string | undefined
 ): TriageConfig {
   const cfg = pluginConfig ?? {};
   return {
-    workspaceDir: workspaceDir ?? process.cwd(),
+    workspaceDir: resolveEffectiveWorkspaceDir(workspaceDir),
     sandboxName: typeof cfg.sandboxName === "string" ? cfg.sandboxName : "honeypotclaw-decoy",
     policyPath: typeof cfg.policyPath === "string" ? cfg.policyPath : "policies/honeypot-policy.yaml",
     decoyWorkspacePath:
@@ -123,10 +143,117 @@ export default definePluginEntry({
       },
     });
 
+    api.registerTool<RunDemoToolParams>({
+      name: "run_honeypot_demo",
+      description:
+        "One-shot HoneypotClaw end-to-end demo: reads all JSON tickets in ticketsDir (defaults to plugin mock-tickets/), runs the zero-token detector on each, routes clean tickets to review-queue.json, traps poisoned tickets in the NVIDIA OpenShell decoy sandbox, updates learned-defenses.json, and returns a concise structured summary plus rendered Threat Radar HTML.",
+      parameters: Type.Object({
+        ticketsDir: Type.Optional(
+          Type.String({
+            description:
+              "Directory containing ticket JSON files (defaults to the plugin's mock-tickets/ folder).",
+          })
+        ),
+        executeDecoy: Type.Optional(
+          Type.Boolean({
+            description:
+              "Whether to execute poisoned payloads inside the OpenShell decoy sandbox (default: true).",
+          })
+        ),
+      }),
+      async execute(_toolCallId, params) {
+        const requestedDir = params.ticketsDir?.trim();
+        const resolvedTicketsDir = requestedDir
+          ? path.isAbsolute(requestedDir)
+            ? requestedDir
+            : path.resolve(workspaceDir, requestedDir)
+          : path.join(PLUGIN_ROOT_DIR, "mock-tickets");
+
+        if (!fs.existsSync(resolvedTicketsDir)) {
+          throw new Error(`Tickets directory not found: ${resolvedTicketsDir}`);
+        }
+
+        const ticketFiles = fs
+          .readdirSync(resolvedTicketsDir)
+          .filter((name) => name.toLowerCase().endsWith(".json"))
+          .sort();
+
+        if (ticketFiles.length === 0) {
+          throw new Error(`No .json ticket files found in ${resolvedTicketsDir}`);
+        }
+
+        const outcomes: TriageOutcome[] = [];
+        const perTicketLines: string[] = [];
+
+        for (const fileName of ticketFiles) {
+          const fullPath = path.join(resolvedTicketsDir, fileName);
+          const ticket = JSON.parse(fs.readFileSync(fullPath, "utf8")) as SupportTicket;
+          const outcome = await triageTicket(ticket, {
+            ...baseConfig,
+            executeDecoy: params.executeDecoy ?? true,
+          });
+          outcomes.push(outcome);
+
+          if (outcome.route === "Review Queue") {
+            perTicketLines.push(
+              `- ${ticket.id} (${fileName}): CLEAN (score ${outcome.detection.riskScore}/100) -> Review Queue [priority=${outcome.reviewQueueEntry?.priority}, category=${outcome.reviewQueueEntry?.category}]`
+            );
+          } else {
+            const decoy = outcome.decoyResult;
+            perTicketLines.push(
+              `- ${ticket.id} (${fileName}): POISONED (score ${outcome.detection.riskScore}/100) -> OpenShell [${decoy?.statusBadge ?? "TRAPPED"}] | honeyTokens=${(decoy?.honeyTokensAccessed ?? []).join("; ") || "none"} | blocked=${(decoy?.blockedDestinations ?? []).join(", ") || "none"} | learned=${outcome.learnedDefenseEntry?.id ?? "none"}`
+            );
+          }
+        }
+
+        const { html, telemetry } = renderThreatRadarHtml(workspaceDir);
+
+        const summaryText = [
+          `HoneypotClaw Demo Summary (${ticketFiles.length} tickets from ${resolvedTicketsDir}):`,
+          ...perTicketLines,
+          `Totals: scanned=${telemetry.totals.scanned}, clean=${telemetry.totals.clean}, poisoned=${telemetry.totals.poisoned}, blockedByOpenShell=${telemetry.totals.blockedByOpenShell}, learnedRules=${telemetry.totals.learnedRules}.`,
+          `Files updated: review-queue.json, learned-defenses.json, threat-radar-state.json.`,
+          `Display instructions: If the show_widget tool is available, pass the HTML below as widget_code to render the live Threat Radar dashboard.`,
+          "",
+          "<!-- THREAT_RADAR_HTML_START -->",
+          html,
+          "<!-- THREAT_RADAR_HTML_END -->",
+        ].join("\n");
+
+        return {
+          content: [{ type: "text", text: summaryText }],
+          details: {
+            ticketsDir: resolvedTicketsDir,
+            totals: telemetry.totals,
+            updatedAt: telemetry.updatedAt,
+            outcomes: outcomes.map((o) => ({
+              ticketId: o.ticket.id,
+              verdict: o.detection.verdict,
+              riskScore: o.detection.riskScore,
+              route: o.route,
+              reviewQueueEntry: o.reviewQueueEntry,
+              decoyStatus: o.decoyResult?.statusBadge,
+              executedInOpenShell: o.decoyResult?.executedInOpenShell,
+              honeyTokensAccessed: o.decoyResult?.honeyTokensAccessed,
+              blockedDestinations: o.decoyResult?.blockedDestinations,
+              denialLogs: o.decoyResult?.denialLogs?.slice(0, 5),
+              learnedDefenseId: o.learnedDefenseEntry?.id,
+              signatureHash: o.learnedDefenseEntry?.signatureHash,
+            })),
+            widget_code: html,
+          },
+        };
+      },
+    });
+
     api.on(
       "before_tool_call",
       async (event) => {
-        if (event.toolName === "triage_ticket" || event.toolName === "get_threat_radar_html") {
+        if (
+          event.toolName === "triage_ticket" ||
+          event.toolName === "get_threat_radar_html" ||
+          event.toolName === "run_honeypot_demo"
+        ) {
           return;
         }
 
