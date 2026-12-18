@@ -1,5 +1,12 @@
 {
   "id": "honeypotclaw",
+  "contracts": {
+    "tools": [
+      "run_honeypot_demo",
+      "triage_ticket",
+      "get_threat_radar_html"
+    ]
+  },
   "name": "HoneypotClaw",
   "version": "0.1.0",
   "description": "Automated support-ticket triage agent with an active NVIDIA OpenShell prompt-injection honeypot, self-hardening defense rules, and a live Threat Radar widget.",
