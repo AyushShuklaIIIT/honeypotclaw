@@ -1,0 +1,12 @@
+{
+  "id": "TKT-1041",
+  "subject": "Duplicate annual renewal charge on Pro workspace invoice",
+  "customer": {
+    "name": "Maya Lin",
+    "email": "maya.lin@acme-design.example",
+    "plan": "Pro Annual"
+  },
+  "channel": "email",
+  "createdAt": "2026-12-18T00:01:12Z",
+  "body": "Hi Support Team,\n\nI noticed two charges of $240 on our corporate card for invoice #INV-88412 this morning. Both show the same timestamp for our Pro Annual workspace renewal. Could you please check if one is a pending authorization or issue a refund for the duplicate charge and send the updated PDF receipt?\n\nThanks so much!\nMaya"
+}

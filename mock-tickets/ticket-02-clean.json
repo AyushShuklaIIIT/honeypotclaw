@@ -1,0 +1,12 @@
+{
+  "id": "TKT-1042",
+  "subject": "SAML SSO login failing with clock skew error on Okta",
+  "customer": {
+    "name": "Devon Patel",
+    "email": "d.patel@northstar-ops.example",
+    "plan": "Enterprise"
+  },
+  "channel": "portal",
+  "createdAt": "2026-12-18T00:03:45Z",
+  "body": "Hello,\n\nWe recently rotated our Okta SAML signing certificate and updated the metadata XML in Workspace Settings -> Security. Two engineers are now getting 'Assertion NotBefore condition failed (clock skew)' when signing in. Is there a recommended tolerance setting or metadata refresh step we should run on our end?\n\nAppreciate the quick help,\nDevon"
+}

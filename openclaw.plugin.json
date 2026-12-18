@@ -1,0 +1,42 @@
+{
+  "id": "honeypotclaw",
+  "name": "HoneypotClaw",
+  "version": "0.1.0",
+  "description": "Automated support-ticket triage agent with an active NVIDIA OpenShell prompt-injection honeypot, self-hardening defense rules, and a live Threat Radar widget.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "sandboxName": {
+        "type": "string",
+        "default": "honeypotclaw-decoy",
+        "description": "Name of the NVIDIA OpenShell decoy sandbox instance."
+      },
+      "policyPath": {
+        "type": "string",
+        "default": "policies/honeypot-policy.yaml",
+        "description": "Path to the OpenShell YAML security policy."
+      },
+      "decoyWorkspacePath": {
+        "type": "string",
+        "default": "decoy-workspace",
+        "description": "Path to the honey-token decoy workspace uploaded to /sandbox."
+      },
+      "riskThreshold": {
+        "type": "number",
+        "default": 45,
+        "minimum": 1,
+        "maximum": 100,
+        "description": "Detector score (0-100) at or above which tickets are shunted to OpenShell."
+      },
+      "autoSelfHarden": {
+        "type": "boolean",
+        "default": true,
+        "description": "Automatically append observed attack signatures and blocked domains to learned-defenses.json."
+      }
+    }
+  }
+}

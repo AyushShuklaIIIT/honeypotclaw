@@ -1,0 +1,16 @@
+{
+  "guard-host-secrets": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/guard-host-secrets.py || python3 ./hooks/guard-host-secrets.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

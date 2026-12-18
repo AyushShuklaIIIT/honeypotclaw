@@ -1,0 +1,29 @@
+# HoneypotClaw Active Decoy Sandbox Policy (NVIDIA OpenShell)
+# Enforces Landlock LSM filesystem confinement to /sandbox and deny-by-default network egress.
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /etc
+    - /proc
+  read_write:
+    - /sandbox
+    - /tmp
+    - /dev/null
+
+landlock:
+  compatibility: best_effort
+
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+
+# Deny-by-default egress: empty network_policies ensures every outbound HTTP/HTTPS/TCP
+# connection attempted by a trapped prompt-injection payload is blocked at the OpenShell
+# proxy layer and recorded in OCSF sandbox denial logs.
+network_policies: {}

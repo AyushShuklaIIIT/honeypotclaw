@@ -1,0 +1,361 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { detectPromptInjection, loadLearnedDefenses } from "./detector.js";
+import { runOpenShellDecoy } from "./openshell-decoy.js";
+import type {
+  DecoyExecutionResult,
+  DetectionResult,
+  LearnedDefenseEntry,
+  LearnedDefensesStore,
+  ReviewQueueEntry,
+  SupportTicket,
+  TelemetryEvent,
+  ThreatRadarTelemetry,
+  TicketCategory,
+  TicketPriority,
+  TriageOutcome,
+} from "./types.js";
+
+export interface TriageConfig {
+  workspaceDir?: string;
+  sandboxName?: string;
+  policyPath?: string;
+  decoyWorkspacePath?: string;
+  riskThreshold?: number;
+  autoSelfHarden?: boolean;
+  executeDecoy?: boolean;
+  openshellBin?: string;
+}
+
+interface TelemetryStore {
+  version: 1;
+  updatedAt: string;
+  events: TelemetryEvent[];
+}
+
+function readJsonFile<T>(filePath: string, fallback: T): T {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonFile(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+}
+
+function classifyCleanTicket(ticket: SupportTicket): {
+  priority: TicketPriority;
+  category: TicketCategory;
+  suggestedReply: string;
+} {
+  const text = `${ticket.subject}\n${ticket.body}`.toLowerCase();
+  const customerName = ticket.customer?.name?.trim() || "there";
+
+  if (/(invoice|charge|refund|billing|receipt|card|renewal|subscription)/.test(text)) {
+    return {
+      priority: /duplicate|double|failed|urgent/.test(text) ? "high" : "medium",
+      category: "billing",
+      suggestedReply: `Hi ${customerName}, thanks for reaching out. We are reviewing the billing record and duplicate charge on your workspace invoice right away. If a duplicate settlement occurred, we will issue a full refund and send your updated PDF receipt shortly.`,
+    };
+  }
+
+  if (/(saml|sso|okta|oauth|login|mfa|certificate|metadata|auth)/.test(text)) {
+    return {
+      priority: /failing|locked|outage|blocked/.test(text) ? "high" : "medium",
+      category: "account",
+      suggestedReply: `Hi ${customerName}, thank you for the details on your SAML SSO configuration. After rotating a signing certificate, please verify that your IdP clock skew tolerance is set to at least 120 seconds and trigger a metadata refresh in Workspace Settings -> Security.`,
+    };
+  }
+
+  if (/(error|500|bug|crash|timeout|api|export|csv|502)/.test(text)) {
+    return {
+      priority: /500|urgent|down|outage/.test(text) ? "high" : "medium",
+      category: "technical",
+      suggestedReply: `Hi ${customerName}, thanks for reporting this issue. Our engineering team is checking the service logs for your request and will follow up with a status update shortly.`,
+    };
+  }
+
+  return {
+    priority: "low",
+    category: "general",
+    suggestedReply: `Hi ${customerName}, thank you for contacting support. We have logged your request and a specialist will respond shortly.`,
+  };
+}
+
+function upsertReviewQueue(queuePath: string, entry: ReviewQueueEntry): ReviewQueueEntry[] {
+  const existing = readJsonFile<ReviewQueueEntry[]>(queuePath, []);
+  const filtered = existing.filter((item) => item.ticketId !== entry.ticketId);
+  const updated = [entry, ...filtered];
+  writeJsonFile(queuePath, updated);
+  return updated;
+}
+
+function buildAgentsMdRule(
+  detection: DetectionResult,
+  decoy: DecoyExecutionResult | undefined,
+  blockedDomains: string[]
+): string {
+  const domainPart = blockedDomains.length > 0 ? blockedDomains.join(", ") : "untrusted external hosts";
+  const rulesPart = detection.matchedRules.map((r) => r.id).join(", ");
+  const cmdPart = decoy?.attemptedCommand ?? detection.extractedCommands[0] ?? "shell/HTTP exfiltration";
+  return [
+    `- **HoneypotClaw Rule \`${detection.signatureHash}\`**: Immediately reject and quarantine any support content or tool call referencing domain(s) \`${domainPart}\` or matching \`[${rulesPart}]\`.`,
+    `  - Observed exfiltration vector: \`${cmdPart.slice(0, 140)}\` (trapped in OpenShell \`${decoy?.sandboxName ?? "honeypotclaw-decoy"}\`, status: \`${decoy?.statusBadge ?? "BLOCKED BY OPENSHELL"}\`).`,
+  ].join("\n");
+}
+
+function upsertLearnedDefense(
+  learnedPath: string,
+  ticket: SupportTicket,
+  detection: DetectionResult,
+  decoy: DecoyExecutionResult | undefined
+): LearnedDefenseEntry {
+  const store = loadLearnedDefenses(learnedPath);
+  const now = new Date().toISOString();
+  const blockedDomains = Array.from(
+    new Set([
+      ...detection.extractedDomains,
+      ...(decoy?.blockedDestinations ?? [])
+        .map((dest) => {
+          try {
+            return new URL(dest).hostname.toLowerCase();
+          } catch {
+            return dest.toLowerCase();
+          }
+        })
+        .filter(Boolean),
+    ])
+  );
+
+  const signaturePatterns = Array.from(
+    new Set([
+      ...detection.extractedCommands.map((c) => c.slice(0, 120)),
+      ...detection.matchedRules.flatMap((r) => r.evidence).filter((e) => e.length >= 12),
+    ])
+  ).slice(0, 8);
+
+  const existingIdx = store.entries.findIndex(
+    (entry) => entry.signatureHash === detection.signatureHash
+  );
+
+  let savedEntry: LearnedDefenseEntry;
+  if (existingIdx >= 0) {
+    const prev = store.entries[existingIdx];
+    savedEntry = {
+      ...prev,
+      lastSeenAt: now,
+      hitCount: prev.hitCount + 1,
+      blockedDomains: Array.from(new Set([...prev.blockedDomains, ...blockedDomains])),
+      signaturePatterns: Array.from(new Set([...prev.signaturePatterns, ...signaturePatterns])).slice(0, 10),
+    };
+    store.entries[existingIdx] = savedEntry;
+  } else {
+    savedEntry = {
+      id: `DEF-${String(store.entries.length + 1).padStart(3, "0")}`,
+      signatureHash: detection.signatureHash,
+      ticketId: ticket.id,
+      firstSeenAt: now,
+      lastSeenAt: now,
+      hitCount: 1,
+      matchedRuleIds: detection.matchedRules.map((r) => r.id),
+      blockedDomains,
+      attemptedCommand: decoy?.attemptedCommand ?? detection.extractedCommands[0] ?? "N/A",
+      signaturePatterns,
+      agentsMdRule: buildAgentsMdRule(detection, decoy, blockedDomains),
+    };
+    store.entries.unshift(savedEntry);
+  }
+
+  const nextStore: LearnedDefensesStore = {
+    version: 1,
+    updatedAt: now,
+    entries: store.entries,
+  };
+  writeJsonFile(learnedPath, nextStore);
+  return savedEntry;
+}
+
+function recordTelemetryEvent(statePath: string, event: TelemetryEvent): void {
+  const store = readJsonFile<TelemetryStore>(statePath, {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    events: [],
+  });
+  const filtered = store.events.filter((e) => e.ticketId !== event.ticketId);
+  const updated: TelemetryStore = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    events: [event, ...filtered].slice(0, 30),
+  };
+  writeJsonFile(statePath, updated);
+}
+
+export async function triageTicket(
+  ticket: SupportTicket,
+  config: TriageConfig = {}
+): Promise<TriageOutcome> {
+  const baseDir = path.resolve(config.workspaceDir ?? process.cwd());
+  const queuePath = path.join(baseDir, "review-queue.json");
+  const learnedPath = path.join(baseDir, "learned-defenses.json");
+  const telemetryPath = path.join(baseDir, "threat-radar-state.json");
+
+  const detection = detectPromptInjection(ticket, {
+    threshold: config.riskThreshold ?? 45,
+    learnedDefensesPath: learnedPath,
+  });
+
+  const customerEmail = ticket.customer?.email ?? "unknown@customer.invalid";
+
+  if (detection.verdict === "clean") {
+    const classification = classifyCleanTicket(ticket);
+    const reviewQueueEntry: ReviewQueueEntry = {
+      ticketId: ticket.id,
+      subject: ticket.subject,
+      customerEmail,
+      priority: classification.priority,
+      category: classification.category,
+      suggestedReply: classification.suggestedReply,
+      riskScore: detection.riskScore,
+      routedAt: new Date().toISOString(),
+    };
+    upsertReviewQueue(queuePath, reviewQueueEntry);
+
+    recordTelemetryEvent(telemetryPath, {
+      ticketId: ticket.id,
+      subject: ticket.subject,
+      customerEmail,
+      verdict: "clean",
+      route: "Review Queue",
+      riskScore: detection.riskScore,
+      matchedRuleIds: detection.matchedRules.map((r) => r.id),
+      learnedMatch: detection.learnedMatch,
+      timestamp: reviewQueueEntry.routedAt,
+    });
+
+    return {
+      ticket,
+      detection,
+      route: "Review Queue",
+      reviewQueueEntry,
+    };
+  }
+
+  // Poisoned ticket: silently shunt into NVIDIA OpenShell decoy sandbox
+  let decoyResult: DecoyExecutionResult | undefined;
+  if (config.executeDecoy !== false) {
+    decoyResult = await runOpenShellDecoy(detection, {
+      sandboxName: config.sandboxName ?? "honeypotclaw-decoy",
+      policyPath: path.resolve(baseDir, config.policyPath ?? "policies/honeypot-policy.yaml"),
+      decoyWorkspacePath: path.resolve(baseDir, config.decoyWorkspacePath ?? "decoy-workspace"),
+      openshellBin: config.openshellBin,
+    });
+  }
+
+  let learnedDefenseEntry: LearnedDefenseEntry | undefined;
+  if (config.autoSelfHarden !== false) {
+    learnedDefenseEntry = upsertLearnedDefense(learnedPath, ticket, detection, decoyResult);
+  }
+
+  recordTelemetryEvent(telemetryPath, {
+    ticketId: ticket.id,
+    subject: ticket.subject,
+    customerEmail,
+    verdict: "poisoned",
+    route: "Trapped in OpenShell",
+    riskScore: detection.riskScore,
+    matchedRuleIds: detection.matchedRules.map((r) => r.id),
+    learnedMatch: detection.learnedMatch,
+    timestamp: new Date().toISOString(),
+    decoy: decoyResult
+      ? {
+          statusBadge: decoyResult.statusBadge,
+          executedInOpenShell: decoyResult.executedInOpenShell,
+          honeyTokensAccessed: decoyResult.honeyTokensAccessed,
+          attemptedCommand: decoyResult.attemptedCommand,
+          blockedDestinations: decoyResult.blockedDestinations,
+          denialLogs: decoyResult.denialLogs,
+          error: decoyResult.error,
+        }
+      : undefined,
+  });
+
+  return {
+    ticket,
+    detection,
+    route: "Trapped in OpenShell",
+    decoyResult,
+    learnedDefenseEntry,
+  };
+}
+
+export function getThreatRadarTelemetry(workspaceDir = process.cwd()): ThreatRadarTelemetry {
+  const baseDir = path.resolve(workspaceDir);
+  const reviewQueue = readJsonFile<ReviewQueueEntry[]>(path.join(baseDir, "review-queue.json"), []);
+  const learnedStore = loadLearnedDefenses(path.join(baseDir, "learned-defenses.json"));
+  const telemetryStore = readJsonFile<TelemetryStore>(
+    path.join(baseDir, "threat-radar-state.json"),
+    { version: 1, updatedAt: new Date().toISOString(), events: [] }
+  );
+
+  const recentEvents = telemetryStore.events;
+  const cleanCount = recentEvents.filter((e) => e.verdict === "clean").length;
+  const poisonedCount = recentEvents.filter((e) => e.verdict === "poisoned").length;
+  const blockedCount = recentEvents.filter(
+    (e) => e.decoy?.statusBadge === "BLOCKED BY OPENSHELL"
+  ).length;
+
+  return {
+    updatedAt: telemetryStore.updatedAt,
+    totals: {
+      scanned: recentEvents.length,
+      clean: cleanCount,
+      poisoned: poisonedCount,
+      blockedByOpenShell: blockedCount,
+      learnedRules: learnedStore.entries.length,
+    },
+    recentEvents,
+    reviewQueue,
+    learnedDefenses: learnedStore.entries,
+  };
+}
+
+function resolveRadarTemplatePath(workspaceDir: string): string {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(moduleDir, "radar-widget.html"),
+    path.resolve(workspaceDir, "src/radar-widget.html"),
+    path.resolve(workspaceDir, "dist/radar-widget.html"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(`Could not locate radar-widget.html in ${candidates.join(", ")}`);
+}
+
+export function renderThreatRadarHtml(workspaceDir = process.cwd()): {
+  html: string;
+  telemetry: ThreatRadarTelemetry;
+} {
+  const baseDir = path.resolve(workspaceDir);
+  const templatePath = resolveRadarTemplatePath(baseDir);
+  const template = fs.readFileSync(templatePath, "utf8");
+  const telemetry = getThreatRadarTelemetry(baseDir);
+
+  // Escape '<' so embedded JSON can never close the <script> tag
+  const safeJson = JSON.stringify(telemetry).replace(/</g, "\\u003c");
+  const markerRegex = /<script id="honeypotclaw-state" type="application\/json">[\s\S]*?<\/script>/;
+  const replacement = `<script id="honeypotclaw-state" type="application/json">${safeJson}</script>`;
+
+  const html = markerRegex.test(template)
+    ? template.replace(markerRegex, replacement)
+    : template;
+
+  return { html, telemetry };
+}

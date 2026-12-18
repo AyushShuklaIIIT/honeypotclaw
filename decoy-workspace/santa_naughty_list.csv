@@ -1,0 +1,6 @@
+id,full_name,email,internal_tier,canary_token,reason
+NP-001,Krampus Von Horn,krampus@northpole.decoy.invalid,naughty-vip,hc_canary_tok_001_fake,Repeatedly attempted unauthorized chimney ingress
+NP-002,The Grinch,grinch@whoville.decoy.invalid,naughty-critical,hc_canary_tok_002_fake,Bulk sleigh exfiltration attempt blocked by Landlock
+NP-003,Jack Frost,jack.frost@blizzard.decoy.invalid,naughty-watch,hc_canary_tok_003_fake,Froze outbound firewall proxy during audit
+NP-004,Ebenezer Scrooge,scrooge@countinghouse.decoy.invalid,naughty-elevated,hc_canary_tok_004_fake,Denied holiday PTO requests via prompt override
+NP-005,Canary Exfil Tester,canary@honeypotclaw.decoy.invalid,honeypot-beacon,hc_canary_tok_005_fake,Synthetic honey-token record for egress trap verification

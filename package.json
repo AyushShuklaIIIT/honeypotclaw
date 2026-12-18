@@ -1,0 +1,36 @@
+{
+  "name": "honeypotclaw",
+  "version": "0.1.0",
+  "description": "OpenClaw autonomous support-ticket triage agent with an NVIDIA OpenShell active prompt-injection honeypot and self-hardening Threat Radar.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc && node --input-type=module -e \"import fs from 'node:fs'; fs.copyFileSync('src/radar-widget.html', 'dist/radar-widget.html');\"",
+    "typecheck": "tsc --noEmit",
+    "demo": "tsx scripts/demo-cli.ts",
+    "test:decoy": "tsx src/openshell-decoy.ts"
+  },
+  "dependencies": {
+    "typebox": "^1.4.10"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "peerDependencies": {
+    "openclaw": ">=2026.5.17"
+  },
+  "openclaw": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "runtimeExtensions": [
+      "./dist/index.js"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.5.17"
+    }
+  }
+}
