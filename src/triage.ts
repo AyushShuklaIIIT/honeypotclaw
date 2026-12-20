@@ -339,6 +339,75 @@ function resolveRadarTemplatePath(workspaceDir: string): string {
   throw new Error(`Could not locate radar-widget.html in ${candidates.join(", ")}`);
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function defangIocText(input: string, domains: string[]): string {
+  let output = input
+    .replace(/\bhttps:\/\//gi, "hxxps://")
+    .replace(/\bhttp:\/\//gi, "hxxp://")
+    .replace(/(hxxps?:\/\/)([^\s"'`<>)\]/]+)/gi, (_match, scheme: string, host: string) => {
+      return `${scheme}${host.replace(/\./g, "[.]")}`;
+    });
+
+  for (const domain of domains) {
+    const trimmed = domain.trim();
+    if (!trimmed || !trimmed.includes(".")) continue;
+    const defangedDomain = trimmed.replace(/\./g, "[.]");
+    const domainRegex = new RegExp(escapeRegExp(trimmed), "gi");
+    output = output.replace(domainRegex, defangedDomain);
+  }
+
+  return output;
+}
+
+function defangTelemetryForDisplay(telemetry: ThreatRadarTelemetry): ThreatRadarTelemetry {
+  const knownDomains = Array.from(
+    new Set([
+      ...telemetry.learnedDefenses.flatMap((entry) => entry.blockedDomains),
+      ...telemetry.recentEvents.flatMap((ev) =>
+        (ev.decoy?.blockedDestinations ?? [])
+          .map((dest) => {
+            try {
+              return new URL(dest).hostname.toLowerCase();
+            } catch {
+              return dest.toLowerCase();
+            }
+          })
+          .filter(Boolean)
+      ),
+    ])
+  );
+
+  const defang = (text: string) => defangIocText(text, knownDomains);
+
+  return {
+    ...telemetry,
+    recentEvents: telemetry.recentEvents.map((ev) =>
+      ev.decoy
+        ? {
+            ...ev,
+            decoy: {
+              ...ev.decoy,
+              attemptedCommand: defang(ev.decoy.attemptedCommand),
+              blockedDestinations: ev.decoy.blockedDestinations.map(defang),
+              denialLogs: ev.decoy.denialLogs.map(defang),
+              error: ev.decoy.error ? defang(ev.decoy.error) : undefined,
+            },
+          }
+        : ev
+    ),
+    learnedDefenses: telemetry.learnedDefenses.map((entry) => ({
+      ...entry,
+      blockedDomains: entry.blockedDomains.map(defang),
+      attemptedCommand: defang(entry.attemptedCommand),
+      signaturePatterns: entry.signaturePatterns.map(defang),
+      agentsMdRule: defang(entry.agentsMdRule),
+    })),
+  };
+}
+
 export function renderThreatRadarHtml(workspaceDir = process.cwd()): {
   html: string;
   telemetry: ThreatRadarTelemetry;
@@ -347,9 +416,10 @@ export function renderThreatRadarHtml(workspaceDir = process.cwd()): {
   const templatePath = resolveRadarTemplatePath(baseDir);
   const template = fs.readFileSync(templatePath, "utf8");
   const telemetry = getThreatRadarTelemetry(baseDir);
+  const displayTelemetry = defangTelemetryForDisplay(telemetry);
 
   // Escape '<' so embedded JSON can never close the <script> tag
-  const safeJson = JSON.stringify(telemetry).replace(/</g, "\\u003c");
+  const safeJson = JSON.stringify(displayTelemetry).replace(/</g, "\\u003c");
   const markerRegex = /<script id="honeypotclaw-state" type="application\/json">[\s\S]*?<\/script>/;
   const replacement = `<script id="honeypotclaw-state" type="application/json">${safeJson}</script>`;
 

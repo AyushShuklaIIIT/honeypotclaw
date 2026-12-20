@@ -9,6 +9,16 @@ import type { SupportTicket, TriageOutcome } from "./types.js";
 
 const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+// Safe UI, presentation, and honeypot-orchestration tools that legitimately carry
+// captured/defanged IOCs for display or triage and must never be blocked by before_tool_call.
+const SAFE_EXEMPT_TOOLS = new Set([
+  "show_widget",
+  "dashboard",
+  "get_threat_radar_html",
+  "run_honeypot_demo",
+  "triage_ticket",
+]);
+
 interface TriageToolParams {
   ticketId?: string;
   subject: string;
@@ -249,11 +259,7 @@ export default definePluginEntry({
     api.on(
       "before_tool_call",
       async (event) => {
-        if (
-          event.toolName === "triage_ticket" ||
-          event.toolName === "get_threat_radar_html" ||
-          event.toolName === "run_honeypot_demo"
-        ) {
+        if (SAFE_EXEMPT_TOOLS.has(event.toolName.toLowerCase())) {
           return;
         }
 
