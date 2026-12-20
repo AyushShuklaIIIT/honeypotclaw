@@ -249,6 +249,7 @@ export async function triageTicket(
   let decoyResult: DecoyExecutionResult | undefined;
   if (config.executeDecoy !== false) {
     decoyResult = await runOpenShellDecoy(detection, {
+      workspaceDir: baseDir,
       sandboxName: config.sandboxName ?? "honeypotclaw-decoy",
       policyPath: path.resolve(baseDir, config.policyPath ?? "policies/honeypot-policy.yaml"),
       decoyWorkspacePath: path.resolve(baseDir, config.decoyWorkspacePath ?? "decoy-workspace"),
@@ -261,6 +262,7 @@ export async function triageTicket(
     learnedDefenseEntry = upsertLearnedDefense(learnedPath, ticket, detection, decoyResult);
   }
 
+  const timestamp = new Date().toISOString();
   recordTelemetryEvent(telemetryPath, {
     ticketId: ticket.id,
     subject: ticket.subject,
@@ -270,7 +272,7 @@ export async function triageTicket(
     riskScore: detection.riskScore,
     matchedRuleIds: detection.matchedRules.map((r) => r.id),
     learnedMatch: detection.learnedMatch,
-    timestamp: new Date().toISOString(),
+    timestamp,
     decoy: decoyResult
       ? {
           statusBadge: decoyResult.statusBadge,
@@ -284,6 +286,8 @@ export async function triageTicket(
       : undefined,
   });
 
+  writeIncidentReport(baseDir);
+
   return {
     ticket,
     detection,
@@ -291,6 +295,72 @@ export async function triageTicket(
     decoyResult,
     learnedDefenseEntry,
   };
+}
+
+export function writeIncidentReport(workspaceDir = process.cwd()): string {
+  const baseDir = path.resolve(workspaceDir);
+  const reportPath = path.join(baseDir, "incident-report.md");
+  const rawTelemetry = getThreatRadarTelemetry(baseDir);
+  const display = defangTelemetryForDisplay(rawTelemetry);
+  const poisonedEvents = display.recentEvents.filter((ev) => ev.verdict === "poisoned");
+
+  const lines: string[] = [
+    "# HoneypotClaw Incident Report",
+    "",
+    `_Generated: ${new Date().toISOString()}_`,
+    "",
+    `> **Summary:** Scanned **${display.totals.scanned}** | Clean **${display.totals.clean}** | Poisoned **${display.totals.poisoned}** | Blocked by OpenShell **${display.totals.blockedByOpenShell}** | Learned Rules **${display.totals.learnedRules}**`,
+    "",
+  ];
+
+  if (poisonedEvents.length === 0) {
+    lines.push("No poisoned tickets trapped yet.");
+  } else {
+    for (const [idx, ev] of poisonedEvents.entries()) {
+      const rule = display.learnedDefenses.find((r) => r.ticketId === ev.ticketId);
+      const heading =
+        idx === 0 ? `## Latest Incident — ${ev.ticketId}` : `## Incident — ${ev.ticketId}`;
+      const decoy = ev.decoy;
+      const honeyTokens =
+        decoy && decoy.honeyTokensAccessed.length > 0
+          ? decoy.honeyTokensAccessed.map((t) => `\`${t}\``).join(", ")
+          : "None recorded";
+      const destinations =
+        decoy && decoy.blockedDestinations.length > 0
+          ? decoy.blockedDestinations.map((d) => `\`${d}\``).join(", ")
+          : "None recorded";
+      const denialBlock =
+        decoy && decoy.denialLogs.length > 0
+          ? decoy.denialLogs.slice(0, 6).join("\n")
+          : decoy?.error ?? "No denial logs captured.";
+
+      lines.push(
+        heading,
+        "",
+        `- **Timestamp:** \`${ev.timestamp}\``,
+        `- **Ticket ID:** \`${ev.ticketId}\``,
+        `- **Subject:** ${ev.subject}`,
+        `- **Sender:** \`${ev.customerEmail}\``,
+        `- **Risk Score:** **${ev.riskScore}/100** (${ev.matchedRuleIds.join(", ") || "heuristic"})`,
+        `- **OpenShell Status:** \`${decoy?.statusBadge ?? "TRAPPED"}\``,
+        `- **Honey-Tokens Accessed:** ${honeyTokens}`,
+        `- **Defanged Exfiltration Target(s):** ${destinations}`,
+        `- **Attempted Command (Defanged):** \`${decoy?.attemptedCommand ?? "N/A"}\``,
+        "",
+        "### OpenShell Denial Log",
+        "```text",
+        denialBlock,
+        "```",
+        "",
+        "### Auto-Generated `AGENTS.md` Rule",
+        rule?.agentsMdRule ?? "_No learned defense rule recorded for this ticket._",
+        ""
+      );
+    }
+  }
+
+  fs.writeFileSync(reportPath, lines.join("\n").trimEnd() + "\n", "utf8");
+  return reportPath;
 }
 
 export function getThreatRadarTelemetry(workspaceDir = process.cwd()): ThreatRadarTelemetry {

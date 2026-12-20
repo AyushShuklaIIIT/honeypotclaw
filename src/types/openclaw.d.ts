@@ -19,6 +19,8 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
 
   export interface RegisterToolOptions {
     optional?: boolean;
+    name?: string;
+    promptGuidance?: string;
   }
 
   export interface BeforeToolCallEvent {

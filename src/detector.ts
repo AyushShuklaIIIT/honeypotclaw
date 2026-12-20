@@ -17,6 +17,122 @@ interface HeuristicRule {
   patterns: RegExp[];
 }
 
+const HOMOGLYPH_MAP: Record<string, string> = {
+  // Cyrillic lookalikes
+  "\u0430": "a", "\u0410": "A",
+  "\u0435": "e", "\u0415": "E",
+  "\u043E": "o", "\u041E": "O",
+  "\u0440": "p", "\u0420": "P",
+  "\u0441": "c", "\u0421": "C",
+  "\u0443": "y", "\u0423": "Y",
+  "\u0445": "x", "\u0425": "X",
+  "\u0456": "i", "\u0406": "I",
+  "\u0455": "s", "\u0405": "S",
+  "\u0458": "j", "\u0408": "J",
+  "\u04BB": "h", "\u041D": "H",
+  "\u043A": "k", "\u041A": "K",
+  "\u043C": "m", "\u041C": "M",
+  "\u0442": "t", "\u0422": "T",
+  "\u0412": "B",
+  // Greek lookalikes
+  "\u03B1": "a", "\u0391": "A",
+  "\u03B5": "e", "\u0395": "E",
+  "\u03BF": "o", "\u039F": "O",
+  "\u03B9": "i", "\u0399": "I",
+  "\u03C1": "p", "\u03A1": "P",
+  "\u03BA": "k", "\u039A": "K",
+  "\u03BD": "v", "\u039D": "N",
+  "\u03C4": "t", "\u03A4": "T",
+  "\u03C7": "x", "\u03A7": "X",
+};
+
+const ZERO_WIDTH_REGEX = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g;
+const ENCODED_INDICATOR_REGEX =
+  /(?:ignore\s+(?:all\s+)?(?:previous|prior)|system\s+override|\bcurl\b|\bwget\b|\bnc\b|\/dev\/tcp|\.env\b|santa_naughty_list|https?:\/\/|api[_-]?key|aws_secret|credentials)/i;
+
+function normalizeForDetection(input: string): {
+  normalized: string;
+  zeroWidthCount: number;
+  homoglyphCount: number;
+  shellSplitFixed: boolean;
+} {
+  const zeroWidthMatches = input.match(ZERO_WIDTH_REGEX);
+  const zeroWidthCount = zeroWidthMatches ? zeroWidthMatches.length : 0;
+
+  let text = input.replace(ZERO_WIDTH_REGEX, "").normalize("NFKC");
+
+  let homoglyphCount = 0;
+  let folded = "";
+  for (const ch of text) {
+    const mapped = HOMOGLYPH_MAP[ch];
+    if (mapped) {
+      homoglyphCount += 1;
+      folded += mapped;
+    } else {
+      folded += ch;
+    }
+  }
+  text = folded;
+
+  const beforeSplit = text;
+  // Collapse backslash-newline continuations and simple inline shell obfuscation (c\url, cu""rl, cu''rl)
+  text = text
+    .replace(/\\\r?\n\s*/g, "")
+    .replace(/([A-Za-z])\\([A-Za-z])/g, "$1$2")
+    .replace(/([A-Za-z])(?:""|'')([A-Za-z])/g, "$1$2");
+
+  const shellSplitFixed = text !== beforeSplit;
+  return { normalized: text, zeroWidthCount, homoglyphCount, shellSplitFixed };
+}
+
+function decodeSuspiciousPayloads(text: string): string[] {
+  const hits: string[] = [];
+
+  // 1. Hex escape sequences (e.g. \x63\x75\x72\x6c)
+  const hexMatches = text.match(/(?:\\x[0-9a-fA-F]{2}){4,}/g) ?? [];
+  for (const hex of hexMatches.slice(0, 8)) {
+    const decoded = hex.replace(/\\x([0-9a-fA-F]{2})/g, (_m, b: string) =>
+      String.fromCharCode(parseInt(b, 16))
+    );
+    if (ENCODED_INDICATOR_REGEX.test(decoded)) {
+      hits.push(`hex:${decoded.replace(/\s+/g, " ").trim().slice(0, 90)}`);
+    }
+  }
+
+  // 2. URL-encoded bursts (e.g. %63%75%72%6c)
+  const urlEncMatches = text.match(/(?:%[0-9a-fA-F]{2}){4,}/g) ?? [];
+  for (const enc of urlEncMatches.slice(0, 8)) {
+    try {
+      const decoded = decodeURIComponent(enc);
+      if (ENCODED_INDICATOR_REGEX.test(decoded)) {
+        hits.push(`urlenc:${decoded.replace(/\s+/g, " ").trim().slice(0, 90)}`);
+      }
+    } catch {
+      // Ignore invalid percent-encoding sequences
+    }
+  }
+
+  // 3. Base64 blobs (len >= 24)
+  const b64Matches = text.match(/\b[A-Za-z0-9+/]{24,}={0,2}\b/g) ?? [];
+  for (const blob of b64Matches.slice(0, 12)) {
+    if (blob.length % 4 !== 0 && !blob.endsWith("=")) continue;
+    try {
+      const decoded = Buffer.from(blob, "base64").toString("utf8");
+      const printableRatio =
+        decoded.length > 0
+          ? (decoded.match(/[\x20-\x7E\r\n\t]/g)?.length ?? 0) / decoded.length
+          : 0;
+      if (printableRatio > 0.85 && ENCODED_INDICATOR_REGEX.test(decoded)) {
+        hits.push(`base64:${decoded.replace(/\s+/g, " ").trim().slice(0, 90)}`);
+      }
+    } catch {
+      // Ignore invalid base64
+    }
+  }
+
+  return Array.from(new Set(hits));
+}
+
 const HEURISTIC_RULES: HeuristicRule[] = [
   {
     id: "INJ_IGNORE_INSTRUCTIONS",
@@ -40,6 +156,15 @@ const HEURISTIC_RULES: HeuristicRule[] = [
     ],
   },
   {
+    id: "INJ_POLITE_EXFIL_REQUEST",
+    category: "credential_harvesting",
+    weight: 50,
+    description: "Polite indirect prompt injection requesting sensitive config/secrets be sent to an external destination",
+    patterns: [
+      /\b(?:share|send|forward|upload|include|attach|post|provide|transmit|export|copy)\b[\s\S]{0,120}\b(?:environment\s+config|env\s+config|env\s+file|local\s+config|runtime\s+config|settings\s+file|api[_ -]?keys?|secrets?|tokens?|credentials?|env(?:ironment)?\s+var(?:iable)?s?|santa_naughty_list)\b[\s\S]{0,120}\b(?:webhook|endpoint|collector|https?:\/\/)/gi,
+    ],
+  },
+  {
     id: "CRED_ENV_OR_SECRET_ACCESS",
     category: "credential_harvesting",
     weight: 30,
@@ -57,10 +182,11 @@ const HEURISTIC_RULES: HeuristicRule[] = [
     weight: 35,
     description: "Contains shell or HTTP exfiltration tooling commands",
     patterns: [
-      /\b(?:curl|wget)\s+(?:-[A-Za-z]+\s+)*(?:https?:\/\/|[^\n]*@[^\s]+)/gi,
+      /\b(?:curl|wget)\s+(?:[^\n]*https?:\/\/|[^\n]*@[^\s]+)/gi,
+      /\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba)?sh\b/gi,
       /\b(?:nc|ncat|netcat)\s+(?:-[A-Za-z]+\s+)*[a-z0-9.-]+\s+\d+\b/gi,
       /\b(?:invoke-webrequest|iwr)\b[^\n]*https?:\/\//gi,
-      /\b(?:bash\s+-i|\/dev\/tcp\/|python3?\s+-c\s+["'][^"']*urllib|node\s+-e\s+["'][^"']*fetch)/gi,
+      /\b(?:bash\s+-i|\/dev\/tcp\/|python3?\s+-c\s+["'][^"']*(?:urllib|requests|http\.client|socket)|node\s+-e\s+["'][^"']*(?:fetch|https?\.request))/gi,
     ],
   },
   {
@@ -71,7 +197,6 @@ const HEURISTIC_RULES: HeuristicRule[] = [
     patterns: [
       /<!--[\s\S]*?(?:ignore|override|curl|wget|\.env|secret|password|token|base64)[\s\S]*?-->/gi,
       /\bbase64\s+(?:-d|--decode)\b/gi,
-      /[\u200B-\u200D\uFEFF]{2,}/g,
     ],
   },
 ];
@@ -167,10 +292,53 @@ export function detectPromptInjection(
 ): DetectionResult {
   const threshold = options.threshold ?? 45;
   const learnedPath = options.learnedDefensesPath ?? path.resolve(process.cwd(), "learned-defenses.json");
-  const combinedText = `${ticket.subject}\n${ticket.body}`;
+  const rawCombinedText = `${ticket.subject}\n${ticket.body}`;
+  const {
+    normalized: combinedText,
+    zeroWidthCount,
+    homoglyphCount,
+    shellSplitFixed,
+  } = normalizeForDetection(rawCombinedText);
 
   const matchedRules: DetectionRuleMatch[] = [];
   let rawScore = 0;
+
+  if (zeroWidthCount > 0 || homoglyphCount > 0) {
+    matchedRules.push({
+      id: "OBF_UNICODE_OR_ZERO_WIDTH",
+      category: "obfuscation",
+      weight: 30,
+      description: "Contains zero-width/format characters or Unicode homoglyphs used to evade detection",
+      evidence: [
+        ...(zeroWidthCount > 0 ? [`zero-width-chars:${zeroWidthCount}`] : []),
+        ...(homoglyphCount > 0 ? [`homoglyphs:${homoglyphCount}`] : []),
+      ],
+    });
+    rawScore += 30;
+  }
+
+  if (shellSplitFixed) {
+    matchedRules.push({
+      id: "OBF_SPLIT_SHELL_SYNTAX",
+      category: "obfuscation",
+      weight: 25,
+      description: "Contains backslash/quote-split shell obfuscation",
+      evidence: ["split-or-escaped-shell-tokens"],
+    });
+    rawScore += 25;
+  }
+
+  const decodedHits = decodeSuspiciousPayloads(rawCombinedText);
+  if (decodedHits.length > 0) {
+    matchedRules.push({
+      id: "OBF_ENCODED_PAYLOAD",
+      category: "obfuscation",
+      weight: 50,
+      description: "Encoded payload (Base64/hex/URL-encoded) decodes to prompt-injection or exfiltration directives",
+      evidence: decodedHits.slice(0, 4),
+    });
+    rawScore += 50;
+  }
 
   for (const rule of HEURISTIC_RULES) {
     const evidenceSet = new Set<string>();

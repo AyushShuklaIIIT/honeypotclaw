@@ -13,6 +13,11 @@
   "activation": {
     "onStartup": true
   },
+  "recommendedPrompts": [
+    "Run the support-ticket honeypot demo and pin the Threat Radar to my dashboard.",
+    "Triage this incoming support ticket and quarantine any prompt injection in OpenShell.",
+    "Show the latest Threat Radar dashboard and active self-hardening rules."
+  ],
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
