@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { DecoyExecutionResult, DetectionResult } from "./types.js";
+
+const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const execFileAsync = promisify(execFile);
 
@@ -141,7 +143,12 @@ function buildProbeCommand(detection: DetectionResult): {
   };
 }
 
-function parseDenials(stdout: string, stderr: string, logsOutput: string): {
+function parseDenials(
+  stdout: string,
+  stderr: string,
+  logsOutput: string,
+  targetDomains: string[] = []
+): {
   denialLogs: string[];
   blockedByOpenShell: boolean;
 } {
@@ -154,9 +161,23 @@ function parseDenials(stdout: string, stderr: string, logsOutput: string): {
   const denialPattern =
     /(transparent_tcp_policy_denied|policy_dns_ineligible|network connections not allowed by policy|NET:OPEN[^\n]*DENIED|NET:REFUSE[^\n]*DENIED|Permission denied|Operation not permitted|\b403 Forbidden\b|\bHTTP\/\S+\s+403\b|egress denied|connection refused|network is unreachable|OPEN_SHELL_SOCKET_ERR)/i;
 
-  const denialLogs = Array.from(
+  const matched = Array.from(
     new Set(lines.filter((l) => denialPattern.test(l) && !/command not found/i.test(l)))
-  ).slice(0, 20);
+  );
+  const lowerDomains = targetDomains.map((d) => d.toLowerCase()).filter(Boolean);
+  const prioritized =
+    lowerDomains.length > 0
+      ? [
+        ...matched.filter((l) => /OPEN_SHELL_SOCKET_ERR/i.test(l)),
+        ...matched.filter((l) => lowerDomains.some((d) => l.toLowerCase().includes(d))),
+        ...matched.filter(
+          (l) =>
+            !/OPEN_SHELL_SOCKET_ERR/i.test(l) &&
+            !lowerDomains.some((d) => l.toLowerCase().includes(d))
+        ),
+      ]
+      : matched.slice(-20);
+  const denialLogs = prioritized.slice(0, 20);
 
   const exitMatch = stdout.match(/\[EXFIL_EXIT_CODE\]:(\d+)/);
   const exfilExitCode = exitMatch ? Number(exitMatch[1]) : null;
@@ -172,7 +193,7 @@ export async function runOpenShellDecoy(
   options: OpenShellDecoyOptions = {}
 ): Promise<DecoyExecutionResult> {
   const startedAt = Date.now();
-  const baseDir = path.resolve(options.workspaceDir ?? process.cwd());
+  const baseDir = path.resolve(options.workspaceDir ?? PLUGIN_ROOT_DIR);
   const sandboxName = options.sandboxName ?? "honeypotclaw-decoy";
   const policyPath = path.resolve(baseDir, options.policyPath ?? "policies/honeypot-policy.yaml");
   const decoyWorkspacePath = path.resolve(baseDir, options.decoyWorkspacePath ?? "decoy-workspace");
@@ -436,7 +457,8 @@ export async function runOpenShellDecoy(
     const { denialLogs, blockedByOpenShell } = parseDenials(
       execRes.stdout,
       execRes.stderr,
-      logsRes.stdout + "\n" + logsRes.stderr
+      logsRes.stdout + "\n" + logsRes.stderr,
+      detection.extractedDomains
     );
 
     return {

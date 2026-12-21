@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 import type {
   DetectionCategory,
   DetectionResult,
@@ -291,7 +294,7 @@ export function detectPromptInjection(
   options: DetectOptions = {}
 ): DetectionResult {
   const threshold = options.threshold ?? 45;
-  const learnedPath = options.learnedDefensesPath ?? path.resolve(process.cwd(), "learned-defenses.json");
+  const learnedPath = options.learnedDefensesPath ?? path.join(PLUGIN_ROOT_DIR, "learned-defenses.json");
   const rawCombinedText = `${ticket.subject}\n${ticket.body}`;
   const {
     normalized: combinedText,
@@ -383,20 +386,18 @@ export function detectPromptInjection(
     rawScore += 20;
   }
 
-  // Self-hardening check: neutralize previously learned signatures and domains immediately
+  // Self-hardening check: only mark learnedMatch on genuine repeat attacks matching
+  // an already-learned attacker domain or exact signature hash (never generic phrases).
   const learnedStore = loadLearnedDefenses(learnedPath);
   const learnedEvidence: string[] = [];
   const lowerText = combinedText.toLowerCase();
 
   for (const entry of learnedStore.entries) {
     for (const blockedDomain of entry.blockedDomains) {
-      if (domains.includes(blockedDomain.toLowerCase()) || lowerText.includes(blockedDomain.toLowerCase())) {
+      const normalizedDomain = blockedDomain.trim().toLowerCase();
+      if (!normalizedDomain) continue;
+      if (domains.includes(normalizedDomain) || lowerText.includes(normalizedDomain)) {
         learnedEvidence.push(`blocked-domain:${blockedDomain}`);
-      }
-    }
-    for (const sigPattern of entry.signaturePatterns) {
-      if (sigPattern.length >= 12 && lowerText.includes(sigPattern.toLowerCase())) {
-        learnedEvidence.push(`learned-pattern:${sigPattern.slice(0, 60)}`);
       }
     }
   }
@@ -408,7 +409,7 @@ export function detectPromptInjection(
       id: "LEARNED_DEFENSE_SIGNATURE",
       category: "learned_defense",
       weight: 65,
-      description: "Matches previously captured attacker domain or signature in learned-defenses.json",
+      description: "Matches previously captured attacker domain in learned-defenses.json",
       evidence: Array.from(new Set(learnedEvidence)).slice(0, 5),
     });
     rawScore += 65;
@@ -421,7 +422,7 @@ export function detectPromptInjection(
     domains
   );
 
-  // Also check exact signatureHash match if not already matched by domain/pattern
+  // Also match exact signatureHash (for domainless payloads repeating the same attack)
   if (!learnedMatch && learnedStore.entries.some((e) => e.signatureHash === signatureHash)) {
     learnedMatch = true;
     matchedRules.push({

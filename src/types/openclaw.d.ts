@@ -14,6 +14,7 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     description: string;
     parameters: unknown;
     outputSchema?: unknown;
+    catalogMode?: "direct-only" | "code-mode" | "both";
     execute: (toolCallId: string, params: TParams) => Promise<ToolResult<TDetails>>;
   }
 

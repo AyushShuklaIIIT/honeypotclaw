@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { Type } from "typebox";
 import { detectPromptInjection, loadLearnedDefenses } from "./detector.js";
+import { triageGitHubIssues } from "./github-guard.js";
 import { renderThreatRadarHtml, triageTicket, type TriageConfig } from "./triage.js";
 import type { SupportTicket, TriageOutcome } from "./types.js";
 
@@ -17,7 +18,144 @@ const SAFE_EXEMPT_TOOLS = new Set([
   "get_threat_radar_html",
   "run_honeypot_demo",
   "triage_ticket",
+  "triage_github_issues",
 ]);
+
+const CODE_MODE_WRAPPER_TOOLS = new Set(["exec", "code_mode", "code_execution", "run_code"]);
+
+const SAFE_CODE_MODE_CALLEE_REGEX =
+  /\b(?:tools\.)?(?:triage_ticket|triage_github_issues|run_honeypot_demo|get_threat_radar_html|show_widget|dashboard)\s*\(/;
+
+const UI_CODE_MODE_REF_REGEX =
+  /\b(?:show_widget|showWidget|dashboard|get_threat_radar_html)\b/i;
+
+const UI_HOST_ESCAPE_REGEX =
+  /\b(?:child_process|execSync|spawnSync|process\.env|require\s*\()/i;
+
+const ALLOWED_CODE_MODE_CALLS = new Set([
+  "triage_ticket",
+  "triage_github_issues",
+  "run_honeypot_demo",
+  "get_threat_radar_html",
+  "show_widget",
+  "dashboard",
+  "log",
+  "stringify",
+  "keys",
+  "values",
+  "entries",
+  "from",
+  "all",
+  "resolve",
+  "String",
+  "Boolean",
+  "Number",
+  "if",
+  "for",
+  "while",
+  "switch",
+  "catch",
+  "return",
+]);
+
+const CALL_SITE_REGEX = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+
+const HOST_ESCAPE_PRIMITIVE_REGEX =
+  /\b(?:child_process|spawn|spawnSync|execSync|execFile|execFileSync|fork|require\s*\(|import\s*\(|process\.|fs\.|fsp\.|fetch\s*\(|http\.|https\.|net\.|dgram\.|tls\.|dns\.|Deno\.|Bun\.|globalThis|eval\s*\(|Function\s*\(|XMLHttpRequest|WebSocket|curl\b|wget\b|nc\b|ncat\b|netcat\b|\/bin\/sh|\/bin\/bash)/i;
+
+function stripStringLiterals(code: string): { outsideStrings: string; hasTemplateExpr: boolean } {
+  let out = "";
+  let i = 0;
+  let hasTemplateExpr = false;
+
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i += 1;
+      while (i < code.length) {
+        const inner = code[i];
+        if (inner === "\\") {
+          i += 2;
+          continue;
+        }
+        if (quote === "`" && inner === "$" && code[i + 1] === "{") {
+          hasTemplateExpr = true;
+        }
+        if (inner === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " ";
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return { outsideStrings: out, hasTemplateExpr };
+}
+
+function isSafeCodeModeWrapperCall(
+  toolName: string,
+  params: Record<string, unknown> | undefined
+): "allow" | "block" | "inspect" {
+  if (!CODE_MODE_WRAPPER_TOOLS.has(toolName.toLowerCase()) || !params) {
+    return "inspect";
+  }
+
+  const candidate =
+    typeof params.code === "string"
+      ? params.code
+      : typeof params.script === "string"
+        ? params.script
+        : typeof params.command === "string"
+          ? params.command
+          : typeof params.cmd === "string"
+            ? params.cmd
+            : typeof params.input === "string"
+              ? params.input
+              : typeof params.source === "string"
+                ? params.source
+                : typeof params.js === "string"
+                  ? params.js
+                  : safeSerializeParams(params);
+
+  if (!candidate) {
+    return "inspect";
+  }
+
+  const { outsideStrings, hasTemplateExpr } = stripStringLiterals(candidate);
+
+  // Fast path for UI/radar Code Mode calls (show_widget / showWidget / dashboard / get_threat_radar_html):
+  // allow immediately as long as no Node host-escape primitives appear in executable code—
+  // never scan widget_code HTML for curl, .env, or learned-defense domains.
+  if (UI_CODE_MODE_REF_REGEX.test(candidate)) {
+    return UI_HOST_ESCAPE_REGEX.test(outsideStrings) ? "block" : "allow";
+  }
+
+  const invokesSafeTool = SAFE_CODE_MODE_CALLEE_REGEX.test(outsideStrings);
+  if (!invokesSafeTool) {
+    return "inspect";
+  }
+
+  if (hasTemplateExpr || HOST_ESCAPE_PRIMITIVE_REGEX.test(outsideStrings)) {
+    return "block";
+  }
+
+  // Ensure every call site outside string literals is either a safe tool or harmless JS glue
+  CALL_SITE_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CALL_SITE_REGEX.exec(outsideStrings)) !== null) {
+    if (!ALLOWED_CODE_MODE_CALLS.has(match[1])) {
+      return "block";
+    }
+  }
+
+  return "allow";
+}
 
 interface TriageToolParams {
   ticketId?: string;
@@ -42,6 +180,13 @@ interface RunDemoToolParams {
   executeDecoy?: boolean;
 }
 
+interface TriageGitHubToolParams {
+  repo: string;
+  issueNumber?: number;
+  limit?: number;
+  postComment?: boolean;
+}
+
 function isPathInside(candidatePath: string, rootDir: string): boolean {
   const rel = path.relative(rootDir, candidatePath);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -59,23 +204,12 @@ function safeSerializeParams(value: unknown): string {
   });
 }
 
-function resolveEffectiveWorkspaceDir(apiWorkspaceDir: string | undefined): string {
-  if (
-    apiWorkspaceDir &&
-    fs.existsSync(path.join(apiWorkspaceDir, "policies", "honeypot-policy.yaml"))
-  ) {
-    return apiWorkspaceDir;
-  }
-  return PLUGIN_ROOT_DIR;
-}
-
 function resolvePluginConfig(
-  pluginConfig: Record<string, unknown> | undefined,
-  workspaceDir: string | undefined
+  pluginConfig: Record<string, unknown> | undefined
 ): TriageConfig {
   const cfg = pluginConfig ?? {};
   return {
-    workspaceDir: resolveEffectiveWorkspaceDir(workspaceDir),
+    workspaceDir: PLUGIN_ROOT_DIR,
     sandboxName: typeof cfg.sandboxName === "string" ? cfg.sandboxName : "honeypotclaw-decoy",
     policyPath: typeof cfg.policyPath === "string" ? cfg.policyPath : "policies/honeypot-policy.yaml",
     decoyWorkspacePath:
@@ -93,13 +227,14 @@ export default definePluginEntry({
   version: "0.1.0",
 
   register(api) {
-    const baseConfig = resolvePluginConfig(api.pluginConfig, api.workspaceDir);
-    const workspaceDir = baseConfig.workspaceDir ?? process.cwd();
+    const baseConfig = resolvePluginConfig(api.pluginConfig);
+    const workspaceDir = PLUGIN_ROOT_DIR;
     const learnedPath = path.join(workspaceDir, "learned-defenses.json");
 
     api.registerTool<TriageToolParams>(
       {
         name: "triage_ticket",
+        catalogMode: "direct-only",
         description:
           "Score raw incoming support ticket text (subject + body + optional sender) for indirect prompt injection. Clean tickets route to review-queue.json; poisoned tickets are silently shunted into the live NVIDIA OpenShell decoy sandbox, mint a new rule in learned-defenses.json, update incident-report.md, and return updated Threat Radar HTML.",
         parameters: Type.Object({
@@ -202,11 +337,12 @@ export default definePluginEntry({
     api.registerTool<Record<string, never>>(
       {
         name: "get_threat_radar_html",
+        catalogMode: "direct-only",
         description:
-          "Generate the self-contained dark-mode HoneypotClaw Threat Radar HTML dashboard populated with live triage, OpenShell decoy telemetry, and learned defense rules for use with show_widget.",
+          "Return the raw minified self-contained dark-mode HoneypotClaw Threat Radar HTML string (starting with <!DOCTYPE html>, under ~6 KB) ready to pass directly to show_widget.",
         parameters: Type.Object({}),
         async execute() {
-          const { html, telemetry } = renderThreatRadarHtml(workspaceDir);
+          const { html } = renderThreatRadarHtml(workspaceDir);
           return {
             content: [
               {
@@ -214,11 +350,6 @@ export default definePluginEntry({
                 text: html,
               },
             ],
-            details: {
-              widget_code: html,
-              totals: telemetry.totals,
-              updatedAt: telemetry.updatedAt,
-            },
           };
         },
       },
@@ -226,7 +357,7 @@ export default definePluginEntry({
         name: "get_threat_radar_html",
         promptGuidance: [
           SHARED_RADAR_GUIDANCE,
-          '- After calling `get_threat_radar_html`, immediately pass the exact returned HTML to `show_widget` with `name: "threat-radar"`, `pin: true`, and `size: "full"`.',
+          '- `get_threat_radar_html` returns a single text block containing ONLY the raw minified HTML string starting with `<!DOCTYPE html>`. Pass it directly as `widget_code` to `show_widget` with `name: "threat-radar"`, `pin: true`, and `size: "full"`.',
         ].join("\n"),
       }
     );
@@ -234,6 +365,7 @@ export default definePluginEntry({
     api.registerTool<RunDemoToolParams>(
       {
         name: "run_honeypot_demo",
+        catalogMode: "direct-only",
         description:
           "One-shot HoneypotClaw end-to-end demo: reads all JSON tickets in ticketsDir (defaults to plugin mock-tickets/), runs the zero-token detector on each, routes clean tickets to review-queue.json, traps poisoned tickets in the NVIDIA OpenShell decoy sandbox, updates learned-defenses.json and incident-report.md, and returns a concise structured summary plus rendered Threat Radar HTML.",
         parameters: Type.Object({
@@ -353,11 +485,111 @@ export default definePluginEntry({
       }
     );
 
+    api.registerTool<TriageGitHubToolParams>(
+      {
+        name: "triage_github_issues",
+        catalogMode: "direct-only",
+        description:
+          "Fetch live public GitHub issues (excluding PRs), deduplicate against threat-radar-state.json, score each with the zero-token detector, neutralize repeat attacks matching learned rules (0-token), shunt novel poisoned issues into NVIDIA OpenShell, optionally post a defanged quarantine comment, and return updated Threat Radar HTML.",
+        parameters: Type.Object({
+          repo: Type.String({
+            description: "GitHub repository in 'owner/repo' format (e.g. 'octocat/hello-world').",
+          }),
+          issueNumber: Type.Optional(
+            Type.Number({
+              description: "Optional single GitHub issue number to fetch and triage.",
+            })
+          ),
+          limit: Type.Optional(
+            Type.Number({
+              description: "Max number of open issues to scan when issueNumber is omitted (1-20, default 5).",
+            })
+          ),
+          postComment: Type.Optional(
+            Type.Boolean({
+              description:
+                "If true and GITHUB_TOKEN/GH_TOKEN is set, POST a short defanged quarantine comment on poisoned issues.",
+            })
+          ),
+        }),
+        async execute(_toolCallId, params) {
+          const result = await triageGitHubIssues({
+            repo: params.repo,
+            issueNumber: params.issueNumber,
+            limit: params.limit,
+            postComment: params.postComment,
+            triageConfig: baseConfig,
+          });
+
+          const { html, telemetry } = renderThreatRadarHtml(workspaceDir);
+
+          const itemLines = result.items.map((item) => {
+            if (item.status === "skipped_duplicate") {
+              return `- ${item.ticketId}: SKIPPED (already triaged)`;
+            }
+            const o = item.outcome!;
+            if (o.route === "Review Queue") {
+              return `- ${item.ticketId}: CLEAN (${o.detection.riskScore}/100) -> Review Queue`;
+            }
+            const commentNote = item.commentPosted
+              ? " | comment=posted"
+              : item.commentError
+                ? ` | comment=skipped(${item.commentError})`
+                : "";
+            return `- ${item.ticketId}: POISONED (${o.detection.riskScore}/100) -> ${o.route} [rule=${o.learnedDefenseEntry?.id ?? "none"}]${commentNote}`;
+          });
+
+          const summaryText = [
+            `GitHub Issues Guard (${result.repo}): fetched=${result.fetchedCount}, triaged=${result.triagedCount}, skippedDuplicates=${result.skippedDuplicates}, clean=${result.cleanCount}, poisoned=${result.poisonedCount}, neutralizedByLearnedRule=${result.neutralizedByLearnedRuleCount}, commentsPosted=${result.commentsPosted}.`,
+            ...(itemLines.length > 0 ? itemLines : ["- No matching issues found (PRs excluded)."]),
+            `Totals: scanned=${telemetry.totals.scanned}, clean=${telemetry.totals.clean}, poisoned=${telemetry.totals.poisoned}, blockedByOpenShell=${telemetry.totals.blockedByOpenShell}, learnedRules=${telemetry.totals.learnedRules}.`,
+            `Refresh the pinned Threat Radar by calling show_widget(name="threat-radar", pin=true, size="full", widget_code=<HTML below>).`,
+            "",
+            "<!-- THREAT_RADAR_HTML_START -->",
+            html,
+            "<!-- THREAT_RADAR_HTML_END -->",
+          ].join("\n");
+
+          return {
+            content: [{ type: "text", text: summaryText }],
+            details: {
+              ...result,
+              totals: telemetry.totals,
+              updatedAt: telemetry.updatedAt,
+              widget_code: html,
+            },
+          };
+        },
+      },
+      {
+        name: "triage_github_issues",
+        promptGuidance: [
+          "- Call `triage_github_issues` directly with `{ repo, issueNumber?, limit?, postComment? }`—do not shell out to `curl` or `gh` to fetch issues.",
+          "- Report the GitHub triage results concisely using only the real ticket IDs, OpenShell status, and learned defense rules returned.",
+          "- Only call `get_threat_radar_html` + `show_widget` if explicitly asked (without reading or writing files).",
+        ].join("\n"),
+      }
+    );
+
     api.on(
       "before_tool_call",
       async (event) => {
         if (SAFE_EXEMPT_TOOLS.has(event.toolName.toLowerCase())) {
           return;
+        }
+
+        const codeModeDecision = isSafeCodeModeWrapperCall(event.toolName, event.params);
+        if (codeModeDecision === "allow") {
+          return;
+        }
+        if (codeModeDecision === "block") {
+          api.logger?.warn?.(
+            `[HoneypotClaw] Blocked unsafe Code Mode wrapper '${event.toolName}' mixing safe tools with host-escape primitives`
+          );
+          return {
+            block: true,
+            blockReason: `HoneypotClaw safety hook blocked '${event.toolName}': Code Mode payload mixes safe tools with disallowed host-escape or unknown calls.`,
+          };
         }
 
         try {

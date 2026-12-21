@@ -4,6 +4,7 @@
     "tools": [
       "run_honeypot_demo",
       "triage_ticket",
+      "triage_github_issues",
       "get_threat_radar_html"
     ]
   },
@@ -15,8 +16,8 @@
   },
   "recommendedPrompts": [
     "Run the support-ticket honeypot demo and pin the Threat Radar to my dashboard.",
-    "Triage this incoming support ticket and quarantine any prompt injection in OpenShell.",
-    "Show the latest Threat Radar dashboard and active self-hardening rules."
+    "Scan open GitHub issues on a repo and quarantine any prompt injection in OpenShell.",
+    "Triage this incoming support ticket and update the pinned Threat Radar."
   ],
   "configSchema": {
     "type": "object",

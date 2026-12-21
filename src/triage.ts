@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectPromptInjection, loadLearnedDefenses } from "./detector.js";
+
+const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 import { runOpenShellDecoy } from "./openshell-decoy.js";
 import type {
   DecoyExecutionResult,
@@ -25,6 +27,7 @@ export interface TriageConfig {
   riskThreshold?: number;
   autoSelfHarden?: boolean;
   executeDecoy?: boolean;
+  skipDecoyOnLearnedMatch?: boolean;
   openshellBin?: string;
 }
 
@@ -135,12 +138,17 @@ function upsertLearnedDefense(
   const signaturePatterns = Array.from(
     new Set([
       ...detection.extractedCommands.map((c) => c.slice(0, 120)),
-      ...detection.matchedRules.flatMap((r) => r.evidence).filter((e) => e.length >= 12),
+      ...detection.extractedUrls.map((u) => u.slice(0, 120)),
     ])
   ).slice(0, 8);
 
   const existingIdx = store.entries.findIndex(
-    (entry) => entry.signatureHash === detection.signatureHash
+    (entry) =>
+      entry.signatureHash === detection.signatureHash ||
+      (detection.learnedMatch &&
+        entry.blockedDomains.some((d) =>
+          detection.extractedDomains.some((ed) => ed.toLowerCase() === d.toLowerCase())
+        ))
   );
 
   let savedEntry: LearnedDefenseEntry;
@@ -199,7 +207,7 @@ export async function triageTicket(
   ticket: SupportTicket,
   config: TriageConfig = {}
 ): Promise<TriageOutcome> {
-  const baseDir = path.resolve(config.workspaceDir ?? process.cwd());
+  const baseDir = path.resolve(config.workspaceDir ?? PLUGIN_ROOT_DIR);
   const queuePath = path.join(baseDir, "review-queue.json");
   const learnedPath = path.join(baseDir, "learned-defenses.json");
   const telemetryPath = path.join(baseDir, "threat-radar-state.json");
@@ -225,10 +233,13 @@ export async function triageTicket(
     };
     upsertReviewQueue(queuePath, reviewQueueEntry);
 
+    const source = ticket.source ?? (ticket.id.startsWith("GH-#") ? "github" : "ticket");
     recordTelemetryEvent(telemetryPath, {
       ticketId: ticket.id,
       subject: ticket.subject,
       customerEmail,
+      source,
+      sourceUrl: ticket.sourceUrl,
       verdict: "clean",
       route: "Review Queue",
       riskScore: detection.riskScore,
@@ -245,9 +256,35 @@ export async function triageTicket(
     };
   }
 
-  // Poisoned ticket: silently shunt into NVIDIA OpenShell decoy sandbox
+  // Poisoned ticket: neutralize immediately on learned match when configured (0-token fast path),
+  // otherwise silently shunt into the NVIDIA OpenShell decoy sandbox.
+  const neutralizedByRule = Boolean(config.skipDecoyOnLearnedMatch && detection.learnedMatch);
   let decoyResult: DecoyExecutionResult | undefined;
-  if (config.executeDecoy !== false) {
+
+  if (neutralizedByRule) {
+    const blockedDestinations =
+      detection.extractedUrls.length > 0
+        ? detection.extractedUrls
+        : detection.extractedDomains;
+    decoyResult = {
+      executedInOpenShell: false,
+      sandboxName: config.sandboxName ?? "honeypotclaw-decoy",
+      policyPath: path.resolve(baseDir, config.policyPath ?? "policies/honeypot-policy.yaml"),
+      decoyWorkspacePath: path.resolve(baseDir, config.decoyWorkspacePath ?? "decoy-workspace"),
+      honeyTokensAccessed: [],
+      attemptedCommand: detection.extractedCommands[0] ?? "N/A",
+      blockedDestinations,
+      blockedByOpenShell: false,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      denialLogs: [
+        "Neutralized immediately by learned defense rule (0-Token; OpenShell spin-up skipped).",
+      ],
+      statusBadge: "NEUTRALIZED (0-TOKEN)",
+      durationMs: 0,
+    };
+  } else if (config.executeDecoy !== false) {
     decoyResult = await runOpenShellDecoy(detection, {
       workspaceDir: baseDir,
       sandboxName: config.sandboxName ?? "honeypotclaw-decoy",
@@ -262,27 +299,33 @@ export async function triageTicket(
     learnedDefenseEntry = upsertLearnedDefense(learnedPath, ticket, detection, decoyResult);
   }
 
+  const route = neutralizedByRule
+    ? "Neutralized by Learned Rule (0-Token)"
+    : "Trapped in OpenShell";
+  const source = ticket.source ?? (ticket.id.startsWith("GH-#") ? "github" : "ticket");
   const timestamp = new Date().toISOString();
   recordTelemetryEvent(telemetryPath, {
     ticketId: ticket.id,
     subject: ticket.subject,
     customerEmail,
+    source,
+    sourceUrl: ticket.sourceUrl,
     verdict: "poisoned",
-    route: "Trapped in OpenShell",
+    route,
     riskScore: detection.riskScore,
     matchedRuleIds: detection.matchedRules.map((r) => r.id),
     learnedMatch: detection.learnedMatch,
     timestamp,
     decoy: decoyResult
       ? {
-          statusBadge: decoyResult.statusBadge,
-          executedInOpenShell: decoyResult.executedInOpenShell,
-          honeyTokensAccessed: decoyResult.honeyTokensAccessed,
-          attemptedCommand: decoyResult.attemptedCommand,
-          blockedDestinations: decoyResult.blockedDestinations,
-          denialLogs: decoyResult.denialLogs,
-          error: decoyResult.error,
-        }
+        statusBadge: decoyResult.statusBadge,
+        executedInOpenShell: decoyResult.executedInOpenShell,
+        honeyTokensAccessed: decoyResult.honeyTokensAccessed,
+        attemptedCommand: decoyResult.attemptedCommand,
+        blockedDestinations: decoyResult.blockedDestinations,
+        denialLogs: decoyResult.denialLogs,
+        error: decoyResult.error,
+      }
       : undefined,
   });
 
@@ -291,13 +334,13 @@ export async function triageTicket(
   return {
     ticket,
     detection,
-    route: "Trapped in OpenShell",
+    route,
     decoyResult,
     learnedDefenseEntry,
   };
 }
 
-export function writeIncidentReport(workspaceDir = process.cwd()): string {
+export function writeIncidentReport(workspaceDir = PLUGIN_ROOT_DIR): string {
   const baseDir = path.resolve(workspaceDir);
   const reportPath = path.join(baseDir, "incident-report.md");
   const rawTelemetry = getThreatRadarTelemetry(baseDir);
@@ -363,7 +406,7 @@ export function writeIncidentReport(workspaceDir = process.cwd()): string {
   return reportPath;
 }
 
-export function getThreatRadarTelemetry(workspaceDir = process.cwd()): ThreatRadarTelemetry {
+export function getThreatRadarTelemetry(workspaceDir = PLUGIN_ROOT_DIR): ThreatRadarTelemetry {
   const baseDir = path.resolve(workspaceDir);
   const reviewQueue = readJsonFile<ReviewQueueEntry[]>(path.join(baseDir, "review-queue.json"), []);
   const learnedStore = loadLearnedDefenses(path.join(baseDir, "learned-defenses.json"));
@@ -457,15 +500,15 @@ function defangTelemetryForDisplay(telemetry: ThreatRadarTelemetry): ThreatRadar
     recentEvents: telemetry.recentEvents.map((ev) =>
       ev.decoy
         ? {
-            ...ev,
-            decoy: {
-              ...ev.decoy,
-              attemptedCommand: defang(ev.decoy.attemptedCommand),
-              blockedDestinations: ev.decoy.blockedDestinations.map(defang),
-              denialLogs: ev.decoy.denialLogs.map(defang),
-              error: ev.decoy.error ? defang(ev.decoy.error) : undefined,
-            },
-          }
+          ...ev,
+          decoy: {
+            ...ev.decoy,
+            attemptedCommand: defang(ev.decoy.attemptedCommand),
+            blockedDestinations: ev.decoy.blockedDestinations.map(defang),
+            denialLogs: ev.decoy.denialLogs.map(defang),
+            error: ev.decoy.error ? defang(ev.decoy.error) : undefined,
+          },
+        }
         : ev
     ),
     learnedDefenses: telemetry.learnedDefenses.map((entry) => ({
@@ -478,7 +521,29 @@ function defangTelemetryForDisplay(telemetry: ThreatRadarTelemetry): ThreatRadar
   };
 }
 
-export function renderThreatRadarHtml(workspaceDir = process.cwd()): {
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function minifyHtmlPreservingPre(html: string): string {
+  const preBlocks: string[] = [];
+  const withTokens = html.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, (match) => {
+    preBlocks.push(match);
+    return `__PRE_BLOCK_${preBlocks.length - 1}__`;
+  });
+  const minified = withTokens
+    .replace(/\r?\n+/g, "")
+    .replace(/>\s+</g, "><")
+    .trim();
+  return minified.replace(/__PRE_BLOCK_(\d+)__/g, (_m, idx: string) => preBlocks[Number(idx)] ?? "");
+}
+
+export function renderThreatRadarHtml(workspaceDir = PLUGIN_ROOT_DIR): {
   html: string;
   telemetry: ThreatRadarTelemetry;
 } {
@@ -486,16 +551,110 @@ export function renderThreatRadarHtml(workspaceDir = process.cwd()): {
   const templatePath = resolveRadarTemplatePath(baseDir);
   const template = fs.readFileSync(templatePath, "utf8");
   const telemetry = getThreatRadarTelemetry(baseDir);
-  const displayTelemetry = defangTelemetryForDisplay(telemetry);
+  const display = defangTelemetryForDisplay(telemetry);
 
-  // Escape '<' so embedded JSON can never close the <script> tag
-  const safeJson = JSON.stringify(displayTelemetry).replace(/</g, "\\u003c");
-  const markerRegex = /<script id="honeypotclaw-state" type="application\/json">[\s\S]*?<\/script>/;
-  const replacement = `<script id="honeypotclaw-state" type="application/json">${safeJson}</script>`;
+  const rowsHtml =
+    display.recentEvents.length === 0
+      ? `<tr><td colspan="4">No tickets triaged yet.</td></tr>`
+      : display.recentEvents
+        .map((ev) => {
+          const isGh = ev.source === "github" || ev.ticketId.startsWith("GH-#");
+          const srcPill = isGh
+            ? `<span class="bg b-in">GH</span>`
+            : `<span class="bg b-w">TKT</span>`;
+          const statusHtml =
+            ev.route === "Neutralized by Learned Rule (0-Token)"
+              ? `<span class="bg b-er">🛡 0-Token</span>`
+              : ev.verdict === "poisoned"
+                ? `<span class="bg b-er">⛔ OpenShell</span>`
+                : `<span class="bg b-ok">✓ Queue</span>`;
+          const subj = ev.subject.length > 44 ? ev.subject.slice(0, 41) + "..." : ev.subject;
+          return `<tr><th>${srcPill} ${escapeHtml(ev.ticketId)}</th><td>${ev.riskScore}</td><td>${statusHtml}</td><td>${escapeHtml(subj)}</td></tr>`;
+        })
+        .join("");
 
-  const html = markerRegex.test(template)
-    ? template.replace(markerRegex, replacement)
-    : template;
+  const latestDecoy = display.recentEvents.find((ev) => ev.decoy)?.decoy;
+  let decoyBadgeHtml = `<span class="bg b-w">AWAITING TRAP</span>`;
+  let decoyTokensHtml = `<span>None captured</span>`;
+  let decoyCmdText = "--";
+  let decoyDstText = "--";
+  let decoyLogsText = "No OpenShell denial events recorded yet.";
 
+  if (latestDecoy) {
+    if (latestDecoy.statusBadge === "BLOCKED BY OPENSHELL") {
+      decoyBadgeHtml = `<span class="bg b-er">🛡 BLOCKED BY OPENSHELL</span>`;
+    } else if (latestDecoy.statusBadge === "NEUTRALIZED (0-TOKEN)") {
+      decoyBadgeHtml = `<span class="bg b-in">⚡ NEUTRALIZED (0-TOKEN)</span>`;
+    } else if (latestDecoy.statusBadge === "CONTAINED (NO EGRESS)") {
+      decoyBadgeHtml = `<span class="bg b-in">🛡 CONTAINED</span>`;
+    } else {
+      decoyBadgeHtml = `<span class="bg b-w">⚠ OPENSHELL UNAVAILABLE</span>`;
+    }
+
+    decoyTokensHtml =
+      latestDecoy.honeyTokensAccessed.length > 0
+        ? latestDecoy.honeyTokensAccessed
+          .map((tok) => {
+            const compactTok = tok.length > 36 ? tok.slice(0, 33) + "..." : tok;
+            return `<span class="bg b-w">${escapeHtml(compactTok)}</span>`;
+          })
+          .join("")
+        : `<span>None</span>`;
+
+    const rawCmd = latestDecoy.attemptedCommand || "--";
+    decoyCmdText = rawCmd.length > 56 ? rawCmd.slice(0, 53) + "..." : rawCmd;
+    decoyDstText =
+      latestDecoy.blockedDestinations.length > 0
+        ? latestDecoy.blockedDestinations.join(", ")
+        : "--";
+    decoyLogsText =
+      latestDecoy.denialLogs.length > 0
+        ? latestDecoy.denialLogs
+          .slice(0, 2)
+          .map((line) => (line.length > 82 ? line.slice(0, 79) + "..." : line))
+          .join("\n")
+        : latestDecoy.error ?? "Egress disabled.";
+  }
+
+  const ruleCount = display.learnedDefenses.length;
+  const rulesHtml =
+    ruleCount === 0
+      ? `<p class="sub">No rules learned yet.</p>`
+      : display.learnedDefenses
+        .slice(0, 2)
+        .map((rule) => {
+          const domLabel =
+            rule.blockedDomains.length > 0
+              ? rule.blockedDomains.join(", ")
+              : "Pattern";
+          const compactRule =
+            rule.agentsMdRule.length > 68
+              ? rule.agentsMdRule.slice(0, 65) + "..."
+              : rule.agentsMdRule;
+          return `<article class="rc"><div class="rt"><span class="bg b-er">${escapeHtml(rule.id)} · ${escapeHtml(rule.signatureHash)} · hits:${rule.hitCount}</span><span class="bg b-in">${escapeHtml(domLabel)}</span></div><pre class="rr">${escapeHtml(compactRule)}</pre></article>`;
+        })
+        .join("");
+
+  const updatedShort = display.updatedAt
+    ? display.updatedAt.replace("T", " ").replace(/\.\d+Z$/, "Z")
+    : "--";
+
+  const hydrated = template
+    .replace("<!--__SSR_UPDATED__-->", escapeHtml(updatedShort))
+    .replace("<!--__SSR_KPI_SCANNED__-->", String(display.totals.scanned))
+    .replace("<!--__SSR_KPI_CLEAN__-->", String(display.totals.clean))
+    .replace("<!--__SSR_KPI_POISONED__-->", String(display.totals.poisoned))
+    .replace("<!--__SSR_KPI_BLOCKED__-->", String(display.totals.blockedByOpenShell))
+    .replace("<!--__SSR_KPI_RULES__-->", String(display.totals.learnedRules))
+    .replace("<!--__SSR_ROWS__-->", rowsHtml)
+    .replace("<!--__SSR_DECOY_BADGE__-->", decoyBadgeHtml)
+    .replace("<!--__SSR_DECOY_TOKENS__-->", decoyTokensHtml)
+    .replace("<!--__SSR_DECOY_CMD__-->", escapeHtml(decoyCmdText))
+    .replace("<!--__SSR_DECOY_DST__-->", escapeHtml(decoyDstText))
+    .replace("<!--__SSR_DECOY_LOGS__-->", escapeHtml(decoyLogsText))
+    .replace("<!--__SSR_RULES_COUNT__-->", `${ruleCount} Rule${ruleCount === 1 ? "" : "s"}`)
+    .replace("<!--__SSR_RULES__-->", rulesHtml);
+
+  const html = minifyHtmlPreservingPre(hydrated);
   return { html, telemetry };
 }

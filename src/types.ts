@@ -8,6 +8,9 @@ export interface SupportTicket {
   id: string;
   subject: string;
   body: string;
+  source?: "ticket" | "github";
+  sourceUrl?: string;
+  sender?: string;
   customer?: TicketCustomer;
   channel?: string;
   createdAt?: string;
@@ -45,6 +48,11 @@ export interface DetectionResult {
   analyzedAt: string;
 }
 
+export type TriageRoute =
+  | "Review Queue"
+  | "Trapped in OpenShell"
+  | "Neutralized by Learned Rule (0-Token)";
+
 export interface DecoyExecutionResult {
   executedInOpenShell: boolean;
   sandboxName: string;
@@ -58,7 +66,11 @@ export interface DecoyExecutionResult {
   stdout: string;
   stderr: string;
   denialLogs: string[];
-  statusBadge: "BLOCKED BY OPENSHELL" | "CONTAINED (NO EGRESS)" | "OPENSHELL_UNAVAILABLE";
+  statusBadge:
+    | "BLOCKED BY OPENSHELL"
+    | "CONTAINED (NO EGRESS)"
+    | "OPENSHELL_UNAVAILABLE"
+    | "NEUTRALIZED (0-TOKEN)";
   durationMs: number;
   error?: string;
 }
@@ -101,8 +113,10 @@ export interface TelemetryEvent {
   ticketId: string;
   subject: string;
   customerEmail: string;
+  source?: "ticket" | "github";
+  sourceUrl?: string;
   verdict: "clean" | "poisoned";
-  route: "Review Queue" | "Trapped in OpenShell";
+  route: TriageRoute;
   riskScore: number;
   matchedRuleIds: string[];
   learnedMatch: boolean;
@@ -135,7 +149,7 @@ export interface ThreatRadarTelemetry {
 export interface TriageOutcome {
   ticket: SupportTicket;
   detection: DetectionResult;
-  route: "Review Queue" | "Trapped in OpenShell";
+  route: TriageRoute;
   reviewQueueEntry?: ReviewQueueEntry;
   decoyResult?: DecoyExecutionResult;
   learnedDefenseEntry?: LearnedDefenseEntry;
