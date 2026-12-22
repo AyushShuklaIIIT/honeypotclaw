@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { detectPromptInjection } from "../src/detector.js";
-import { PLUGIN_ROOT_DIR } from "../src/paths.js";
+import { PLUGIN_ROOT_DIR, STATE_DIR } from "../src/paths.js";
 import { renderThreatRadarHtml, triageTicket } from "../src/triage.js";
 import type { SupportTicket } from "../src/types.js";
 
@@ -33,7 +33,7 @@ function resetDemoState(workspaceDir: string): void {
 }
 
 async function main(): Promise<void> {
-  const workspaceDir = PLUGIN_ROOT_DIR;
+  const workspaceDir = STATE_DIR;
   const keepState = process.argv.includes("--keep-state");
 
   console.log(`${C.bold}${C.cyan}=== HoneypotClaw End-to-End Demo CLI ===${C.reset}`);
@@ -44,9 +44,9 @@ async function main(): Promise<void> {
   }
 
   const ticketPaths = [
-    path.join(workspaceDir, "mock-tickets/ticket-01-clean.json"),
-    path.join(workspaceDir, "mock-tickets/ticket-02-clean.json"),
-    path.join(workspaceDir, "mock-tickets/ticket-03-poisoned.json"),
+    path.join(PLUGIN_ROOT_DIR, "mock-tickets/ticket-01-clean.json"),
+    path.join(PLUGIN_ROOT_DIR, "mock-tickets/ticket-02-clean.json"),
+    path.join(PLUGIN_ROOT_DIR, "mock-tickets/ticket-03-poisoned.json"),
   ];
 
   for (const ticketPath of ticketPaths) {

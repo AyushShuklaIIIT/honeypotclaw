@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectPromptInjection, loadLearnedDefenses } from "./detector.js";
-import { PLUGIN_ROOT_DIR } from "./paths.js";
+import { PLUGIN_ROOT_DIR, STATE_DIR } from "./paths.js";
 import { runOpenShellDecoy } from "./openshell-decoy.js";
 import type {
   DecoyExecutionResult,
@@ -229,7 +229,7 @@ export async function triageTicket(
   ticket: SupportTicket,
   config: TriageConfig = {}
 ): Promise<TriageOutcome> {
-  const baseDir = path.resolve(config.workspaceDir ?? PLUGIN_ROOT_DIR);
+  const baseDir = path.resolve(config.workspaceDir ?? STATE_DIR);
   const queuePath = path.join(baseDir, "review-queue.json");
   const learnedPath = path.join(baseDir, "learned-defenses.json");
   const telemetryPath = path.join(baseDir, "threat-radar-state.json");
@@ -295,8 +295,11 @@ export async function triageTicket(
     decoyResult = {
       executedInOpenShell: false,
       sandboxName: config.sandboxName ?? "honeypotclaw-decoy",
-      policyPath: path.resolve(baseDir, config.policyPath ?? "policies/honeypot-policy.yaml"),
-      decoyWorkspacePath: path.resolve(baseDir, config.decoyWorkspacePath ?? "decoy-workspace"),
+      policyPath: path.resolve(PLUGIN_ROOT_DIR, config.policyPath ?? "policies/honeypot-policy.yaml"),
+      decoyWorkspacePath: path.resolve(
+        PLUGIN_ROOT_DIR,
+        config.decoyWorkspacePath ?? "decoy-workspace"
+      ),
       honeyTokensAccessed: [],
       attemptedCommand: detection.extractedCommands[0] ?? "N/A",
       blockedDestinations,
@@ -311,11 +314,19 @@ export async function triageTicket(
       durationMs: 0,
     };
   } else if (config.executeDecoy !== false) {
+    const assetRoot = fs.existsSync(
+      path.resolve(baseDir, config.policyPath ?? "policies/honeypot-policy.yaml")
+    )
+      ? baseDir
+      : PLUGIN_ROOT_DIR;
     decoyResult = await runOpenShellDecoy(detection, {
-      workspaceDir: baseDir,
+      workspaceDir: assetRoot,
       sandboxName: config.sandboxName ?? "honeypotclaw-decoy",
-      policyPath: path.resolve(baseDir, config.policyPath ?? "policies/honeypot-policy.yaml"),
-      decoyWorkspacePath: path.resolve(baseDir, config.decoyWorkspacePath ?? "decoy-workspace"),
+      policyPath: path.resolve(assetRoot, config.policyPath ?? "policies/honeypot-policy.yaml"),
+      decoyWorkspacePath: path.resolve(
+        assetRoot,
+        config.decoyWorkspacePath ?? "decoy-workspace"
+      ),
       openshellBin: config.openshellBin,
     });
   }
@@ -377,7 +388,7 @@ export async function triageTicket(
 }
 
 export function writeIncidentReport(
-  workspaceDir = PLUGIN_ROOT_DIR,
+  workspaceDir = STATE_DIR,
   logger?: TriageLogger
 ): string {
   const baseDir = path.resolve(workspaceDir);
@@ -453,7 +464,7 @@ export function writeIncidentReport(
   return reportPath;
 }
 
-export function getThreatRadarTelemetry(workspaceDir = PLUGIN_ROOT_DIR): ThreatRadarTelemetry {
+export function getThreatRadarTelemetry(workspaceDir = STATE_DIR): ThreatRadarTelemetry {
   const baseDir = path.resolve(workspaceDir);
   const reviewQueue = readJsonFile<ReviewQueueEntry[]>(path.join(baseDir, "review-queue.json"), []);
   const learnedStore = loadLearnedDefenses(path.join(baseDir, "learned-defenses.json"));
@@ -592,12 +603,12 @@ function minifyHtmlPreservingPre(html: string): string {
   return minified.replace(/__PRE_BLOCK_(\d+)__/g, (_m, idx: string) => preBlocks[Number(idx)] ?? "");
 }
 
-export function renderThreatRadarHtml(workspaceDir = PLUGIN_ROOT_DIR): {
+export function renderThreatRadarHtml(workspaceDir = STATE_DIR): {
   html: string;
   telemetry: ThreatRadarTelemetry;
 } {
   const baseDir = path.resolve(workspaceDir);
-  const templatePath = resolveRadarTemplatePath(baseDir);
+  const templatePath = resolveRadarTemplatePath(PLUGIN_ROOT_DIR);
   const template = fs.readFileSync(templatePath, "utf8");
   const telemetry = getThreatRadarTelemetry(baseDir);
   const display = defangTelemetryForDisplay(telemetry);

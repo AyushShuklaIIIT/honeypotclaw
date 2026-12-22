@@ -4,7 +4,7 @@ import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { Type } from "typebox";
 import { detectPromptInjection, loadLearnedDefenses } from "./detector.js";
 import { triageGitHubIssues } from "./github-guard.js";
-import { PLUGIN_ROOT_DIR } from "./paths.js";
+import { PLUGIN_ROOT_DIR, STATE_DIR } from "./paths.js";
 import { renderThreatRadarHtml, triageTicket, type TriageConfig } from "./triage.js";
 import type { SupportTicket, TriageOutcome } from "./types.js";
 
@@ -207,7 +207,7 @@ function resolvePluginConfig(
 ): TriageConfig {
   const cfg = pluginConfig ?? {};
   return {
-    workspaceDir: PLUGIN_ROOT_DIR,
+    workspaceDir: STATE_DIR,
     sandboxName: typeof cfg.sandboxName === "string" ? cfg.sandboxName : "honeypotclaw-decoy",
     policyPath: typeof cfg.policyPath === "string" ? cfg.policyPath : "policies/honeypot-policy.yaml",
     decoyWorkspacePath:
@@ -227,10 +227,10 @@ export default definePluginEntry({
   register(api) {
     const baseConfig: TriageConfig = {
       ...resolvePluginConfig(api.pluginConfig),
-      workspaceDir: PLUGIN_ROOT_DIR,
+      workspaceDir: STATE_DIR,
       logger: api.logger,
     };
-    const learnedPath = path.join(PLUGIN_ROOT_DIR, "learned-defenses.json");
+    const learnedPath = path.join(STATE_DIR, "learned-defenses.json");
 
     api.registerTool<TriageToolParams>(
       {
@@ -276,7 +276,7 @@ export default definePluginEntry({
             }
           );
 
-          const { html, telemetry } = renderThreatRadarHtml(PLUGIN_ROOT_DIR);
+          const { html, telemetry } = renderThreatRadarHtml(STATE_DIR);
 
           const summaryLines =
             outcome.route === "Review Queue"
@@ -296,7 +296,7 @@ export default definePluginEntry({
                   outcome.learnedDefenseEntry
                     ? `Self-hardened rule ${outcome.learnedDefenseEntry.id} (${outcome.learnedDefenseEntry.signatureHash}) saved to learned-defenses.json.`
                     : "Self-hardening disabled.",
-                  `SOC incident report updated: ${path.join(PLUGIN_ROOT_DIR, "incident-report.md")}.`,
+                  `SOC incident report updated: ${path.join(STATE_DIR, "incident-report.md")}.`,
                   `Totals: scanned=${telemetry.totals.scanned}, clean=${telemetry.totals.clean}, poisoned=${telemetry.totals.poisoned}, blockedByOpenShell=${telemetry.totals.blockedByOpenShell}, learnedRules=${telemetry.totals.learnedRules}.`,
                   `Update the pinned Threat Radar by calling show_widget(name="threat-radar", pin=true, size="full", widget_code=<HTML below>).`,
                 ];
@@ -318,7 +318,7 @@ export default definePluginEntry({
               ...outcome,
               incidentReportPath:
                 outcome.route === "Trapped in OpenShell"
-                  ? path.join(PLUGIN_ROOT_DIR, "incident-report.md")
+                  ? path.join(STATE_DIR, "incident-report.md")
                   : undefined,
               totals: telemetry.totals,
               widget_code: html,
@@ -343,7 +343,7 @@ export default definePluginEntry({
           "Return the raw minified self-contained dark-mode HoneypotClaw Threat Radar HTML string (starting with <!DOCTYPE html>, under ~6 KB) ready to pass directly to show_widget.",
         parameters: Type.Object({}),
         async execute() {
-          const { html } = renderThreatRadarHtml(PLUGIN_ROOT_DIR);
+          const { html } = renderThreatRadarHtml(STATE_DIR);
           return {
             content: [
               {
@@ -434,13 +434,13 @@ export default definePluginEntry({
             }
           }
 
-          const { html, telemetry } = renderThreatRadarHtml(PLUGIN_ROOT_DIR);
+          const { html, telemetry } = renderThreatRadarHtml(STATE_DIR);
 
           const summaryText = [
             `HoneypotClaw Demo Summary (${ticketFiles.length} tickets from ${resolvedTicketsDir}):`,
             ...perTicketLines,
             `Totals: scanned=${telemetry.totals.scanned}, clean=${telemetry.totals.clean}, poisoned=${telemetry.totals.poisoned}, blockedByOpenShell=${telemetry.totals.blockedByOpenShell}, learnedRules=${telemetry.totals.learnedRules}.`,
-            `Files updated: review-queue.json, learned-defenses.json, threat-radar-state.json, ${path.join(PLUGIN_ROOT_DIR, "incident-report.md")}.`,
+            `Files updated: review-queue.json, learned-defenses.json, threat-radar-state.json, ${path.join(STATE_DIR, "incident-report.md")}.`,
             `Display instructions: Call show_widget with name="threat-radar", pin=true, size="full", and the exact HTML below as widget_code.`,
             "",
             "<!-- THREAT_RADAR_HTML_START -->",
@@ -452,7 +452,7 @@ export default definePluginEntry({
             content: [{ type: "text", text: summaryText }],
             details: {
               ticketsDir: resolvedTicketsDir,
-              incidentReportPath: path.join(PLUGIN_ROOT_DIR, "incident-report.md"),
+              incidentReportPath: path.join(STATE_DIR, "incident-report.md"),
               totals: telemetry.totals,
               updatedAt: telemetry.updatedAt,
               outcomes: outcomes.map((o) => ({
@@ -518,12 +518,12 @@ export default definePluginEntry({
             postComment: params.postComment,
             triageConfig: {
               ...baseConfig,
-              workspaceDir: PLUGIN_ROOT_DIR,
+              workspaceDir: STATE_DIR,
               logger: api.logger,
             },
           });
 
-          const { html, telemetry } = renderThreatRadarHtml(PLUGIN_ROOT_DIR);
+          const { html, telemetry } = renderThreatRadarHtml(STATE_DIR);
 
           const itemLines = result.items.map((item) => {
             if (item.status === "skipped_duplicate") {
@@ -541,7 +541,7 @@ export default definePluginEntry({
             return `- ${item.ticketId}: POISONED (${o.detection.riskScore}/100) -> ${o.route} [rule=${o.learnedDefenseEntry?.id ?? "none"}]${commentNote}`;
           });
 
-          const incidentReportPath = path.join(PLUGIN_ROOT_DIR, "incident-report.md");
+          const incidentReportPath = path.join(STATE_DIR, "incident-report.md");
           const summaryText = [
             `GitHub Issues Guard (${result.repo}): fetched=${result.fetchedCount}, triaged=${result.triagedCount}, skippedDuplicates=${result.skippedDuplicates}, clean=${result.cleanCount}, poisoned=${result.poisonedCount}, neutralizedByLearnedRule=${result.neutralizedByLearnedRuleCount}, commentsPosted=${result.commentsPosted}.`,
             ...(itemLines.length > 0 ? itemLines : ["- No matching issues found (PRs excluded)."]),

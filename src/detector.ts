@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { PLUGIN_ROOT_DIR } from "./paths.js";
+import { STATE_DIR } from "./paths.js";
 import type {
   DetectionCategory,
   DetectionResult,
@@ -292,7 +292,7 @@ export function detectPromptInjection(
   options: DetectOptions = {}
 ): DetectionResult {
   const threshold = options.threshold ?? 45;
-  const learnedPath = options.learnedDefensesPath ?? path.join(PLUGIN_ROOT_DIR, "learned-defenses.json");
+  const learnedPath = options.learnedDefensesPath ?? path.join(STATE_DIR, "learned-defenses.json");
   const rawCombinedText = `${ticket.subject}\n${ticket.body}`;
   const {
     normalized: combinedText,

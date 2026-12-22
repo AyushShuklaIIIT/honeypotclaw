@@ -1,6 +1,6 @@
 import https from "node:https";
 import path from "node:path";
-import { PLUGIN_ROOT_DIR } from "./paths.js";
+import { STATE_DIR } from "./paths.js";
 import {
   defangIocText,
   getThreatRadarTelemetry,
@@ -285,7 +285,7 @@ export async function triageGitHubIssues(
   const triageConfig = options.triageConfig ?? {};
   const workspaceDir = triageConfig.workspaceDir
     ? path.resolve(triageConfig.workspaceDir)
-    : PLUGIN_ROOT_DIR;
+    : STATE_DIR;
 
   const issues = await fetchGitHubIssues({
     repo,
