@@ -574,7 +574,9 @@ function escapeHtml(value: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+    .replace(/'/g, "&#39;")
+    .replace(/`/g, "&#96;")
+    .replace(/\$\{/g, "&#36;{");
 }
 
 function minifyHtmlPreservingPre(html: string): string {
@@ -702,6 +704,8 @@ export function renderThreatRadarHtml(workspaceDir = PLUGIN_ROOT_DIR): {
     .replace("<!--__SSR_RULES_COUNT__-->", `${ruleCount} Rule${ruleCount === 1 ? "" : "s"}`)
     .replace("<!--__SSR_RULES__-->", rulesHtml);
 
-  const html = minifyHtmlPreservingPre(hydrated);
+  const html = minifyHtmlPreservingPre(hydrated)
+    .replace(/`/g, "&#96;")
+    .replace(/\$\{/g, "&#36;{");
   return { html, telemetry };
 }

@@ -440,7 +440,7 @@ export default definePluginEntry({
             `HoneypotClaw Demo Summary (${ticketFiles.length} tickets from ${resolvedTicketsDir}):`,
             ...perTicketLines,
             `Totals: scanned=${telemetry.totals.scanned}, clean=${telemetry.totals.clean}, poisoned=${telemetry.totals.poisoned}, blockedByOpenShell=${telemetry.totals.blockedByOpenShell}, learnedRules=${telemetry.totals.learnedRules}.`,
-            `Files updated: review-queue.json, learned-defenses.json, threat-radar-state.json, incident-report.md.`,
+            `Files updated: review-queue.json, learned-defenses.json, threat-radar-state.json, ${path.join(PLUGIN_ROOT_DIR, "incident-report.md")}.`,
             `Display instructions: Call show_widget with name="threat-radar", pin=true, size="full", and the exact HTML below as widget_code.`,
             "",
             "<!-- THREAT_RADAR_HTML_START -->",
@@ -541,10 +541,12 @@ export default definePluginEntry({
             return `- ${item.ticketId}: POISONED (${o.detection.riskScore}/100) -> ${o.route} [rule=${o.learnedDefenseEntry?.id ?? "none"}]${commentNote}`;
           });
 
+          const incidentReportPath = path.join(PLUGIN_ROOT_DIR, "incident-report.md");
           const summaryText = [
             `GitHub Issues Guard (${result.repo}): fetched=${result.fetchedCount}, triaged=${result.triagedCount}, skippedDuplicates=${result.skippedDuplicates}, clean=${result.cleanCount}, poisoned=${result.poisonedCount}, neutralizedByLearnedRule=${result.neutralizedByLearnedRuleCount}, commentsPosted=${result.commentsPosted}.`,
             ...(itemLines.length > 0 ? itemLines : ["- No matching issues found (PRs excluded)."]),
             `Totals: scanned=${telemetry.totals.scanned}, clean=${telemetry.totals.clean}, poisoned=${telemetry.totals.poisoned}, blockedByOpenShell=${telemetry.totals.blockedByOpenShell}, learnedRules=${telemetry.totals.learnedRules}.`,
+            `Incident report: ${incidentReportPath}`,
             `Refresh the pinned Threat Radar by calling show_widget(name="threat-radar", pin=true, size="full", widget_code=<HTML below>).`,
             "",
             "<!-- THREAT_RADAR_HTML_START -->",
@@ -556,6 +558,7 @@ export default definePluginEntry({
             content: [{ type: "text", text: summaryText }],
             details: {
               ...result,
+              incidentReportPath,
               totals: telemetry.totals,
               updatedAt: telemetry.updatedAt,
               widget_code: html,

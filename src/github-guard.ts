@@ -1,3 +1,4 @@
+import https from "node:https";
 import path from "node:path";
 import { PLUGIN_ROOT_DIR } from "./paths.js";
 import {
@@ -129,6 +130,83 @@ function buildDefangedComment(outcome: TriageOutcome): string {
   ].join("\n");
 }
 
+interface HttpsResponse {
+  statusCode: number;
+  statusMessage: string;
+  body: string;
+}
+
+function httpsRequestOnce(
+  urlString: string,
+  options: {
+    method?: "GET" | "POST";
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+  }
+): Promise<HttpsResponse> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlString);
+    const req = https.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: options.method ?? "GET",
+        headers: options.headers,
+        family: 4, // Force IPv4 to avoid WSL2 IPv6 happy-eyeballs timeouts
+        timeout: options.timeoutMs ?? 10_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            statusMessage: res.statusMessage ?? "",
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      }
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Request to ${parsed.hostname} timed out after ${options.timeoutMs ?? 10_000}ms`));
+    });
+    req.on("error", reject);
+
+    if (options.body) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+async function httpsRequestWithRetry(
+  urlString: string,
+  options: {
+    method?: "GET" | "POST";
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+    retries?: number;
+  }
+): Promise<HttpsResponse> {
+  const maxRetries = options.retries ?? 1;
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      return await httpsRequestOnce(urlString, options);
+    } catch (err: unknown) {
+      lastError = err;
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
 async function postQuarantineComment(
   repo: string,
   issueNumber: number,
@@ -139,21 +217,25 @@ async function postQuarantineComment(
   }
 
   const url = `${GITHUB_API_BASE}/repos/${repo}/issues/${issueNumber}/comments`;
-  const res = await fetch(url, {
+  const payload = JSON.stringify({
+    body: buildDefangedComment(outcome),
+  });
+  const res = await httpsRequestWithRetry(url, {
     method: "POST",
     headers: {
       ...buildGitHubHeaders(),
       "Content-Type": "application/json",
+      "Content-Length": String(Buffer.byteLength(payload, "utf8")),
     },
-    body: JSON.stringify({
-      body: buildDefangedComment(outcome),
-    }),
+    body: payload,
+    timeoutMs: 10_000,
+    retries: 1,
   });
 
-  if (!res.ok) {
+  if (res.statusCode < 200 || res.statusCode >= 300) {
     return {
       posted: false,
-      error: `GitHub comment POST failed (${res.status} ${res.statusText})`,
+      error: `GitHub comment POST failed (${res.statusCode} ${res.statusMessage})`,
     };
   }
   return { posted: true };
@@ -175,11 +257,11 @@ export async function fetchGitHubIssues(options: {
       throw new Error(`Invalid issueNumber '${options.issueNumber}'. Must be a positive integer.`);
     }
     const url = `${GITHUB_API_BASE}/repos/${repo}/issues/${options.issueNumber}`;
-    const res = await fetch(url, { headers });
-    if (!res.ok) {
-      throw new Error(`GitHub API error (${res.status} ${res.statusText}) fetching ${url}`);
+    const res = await httpsRequestWithRetry(url, { headers, timeoutMs: 10_000, retries: 1 });
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw new Error(`GitHub API error (${res.statusCode} ${res.statusMessage}) fetching ${url}`);
     }
-    const item = (await res.json()) as GitHubIssueApiItem;
+    const item = JSON.parse(res.body) as GitHubIssueApiItem;
     if (item.pull_request) {
       return [];
     }
@@ -188,11 +270,11 @@ export async function fetchGitHubIssues(options: {
 
   const limit = Math.min(20, Math.max(1, options.limit ?? 5));
   const url = `${GITHUB_API_BASE}/repos/${repo}/issues?state=open&per_page=${limit}`;
-  const res = await fetch(url, { headers });
-  if (!res.ok) {
-    throw new Error(`GitHub API error (${res.status} ${res.statusText}) fetching ${url}`);
+  const res = await httpsRequestWithRetry(url, { headers, timeoutMs: 10_000, retries: 1 });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`GitHub API error (${res.statusCode} ${res.statusMessage}) fetching ${url}`);
   }
-  const list = (await res.json()) as GitHubIssueApiItem[];
+  const list = JSON.parse(res.body) as GitHubIssueApiItem[];
   return Array.isArray(list) ? list.filter((item) => !item.pull_request) : [];
 }
 
