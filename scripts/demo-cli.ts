@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { detectPromptInjection } from "../src/detector.js";
+import { PLUGIN_ROOT_DIR } from "../src/paths.js";
 import { renderThreatRadarHtml, triageTicket } from "../src/triage.js";
 import type { SupportTicket } from "../src/types.js";
 
@@ -32,7 +33,7 @@ function resetDemoState(workspaceDir: string): void {
 }
 
 async function main(): Promise<void> {
-  const workspaceDir = process.cwd();
+  const workspaceDir = PLUGIN_ROOT_DIR;
   const keepState = process.argv.includes("--keep-state");
 
   console.log(`${C.bold}${C.cyan}=== HoneypotClaw End-to-End Demo CLI ===${C.reset}`);

@@ -230,8 +230,7 @@ export default definePluginEntry({
       workspaceDir: PLUGIN_ROOT_DIR,
       logger: api.logger,
     };
-    const workspaceDir = PLUGIN_ROOT_DIR;
-    const learnedPath = path.join(workspaceDir, "learned-defenses.json");
+    const learnedPath = path.join(PLUGIN_ROOT_DIR, "learned-defenses.json");
 
     api.registerTool<TriageToolParams>(
       {
@@ -277,7 +276,7 @@ export default definePluginEntry({
             }
           );
 
-          const { html, telemetry } = renderThreatRadarHtml(workspaceDir);
+          const { html, telemetry } = renderThreatRadarHtml(PLUGIN_ROOT_DIR);
 
           const summaryLines =
             outcome.route === "Review Queue"
@@ -297,7 +296,7 @@ export default definePluginEntry({
                   outcome.learnedDefenseEntry
                     ? `Self-hardened rule ${outcome.learnedDefenseEntry.id} (${outcome.learnedDefenseEntry.signatureHash}) saved to learned-defenses.json.`
                     : "Self-hardening disabled.",
-                  `SOC incident report updated: ${path.join(workspaceDir, "incident-report.md")}.`,
+                  `SOC incident report updated: ${path.join(PLUGIN_ROOT_DIR, "incident-report.md")}.`,
                   `Totals: scanned=${telemetry.totals.scanned}, clean=${telemetry.totals.clean}, poisoned=${telemetry.totals.poisoned}, blockedByOpenShell=${telemetry.totals.blockedByOpenShell}, learnedRules=${telemetry.totals.learnedRules}.`,
                   `Update the pinned Threat Radar by calling show_widget(name="threat-radar", pin=true, size="full", widget_code=<HTML below>).`,
                 ];
@@ -319,7 +318,7 @@ export default definePluginEntry({
               ...outcome,
               incidentReportPath:
                 outcome.route === "Trapped in OpenShell"
-                  ? path.join(workspaceDir, "incident-report.md")
+                  ? path.join(PLUGIN_ROOT_DIR, "incident-report.md")
                   : undefined,
               totals: telemetry.totals,
               widget_code: html,
@@ -344,7 +343,7 @@ export default definePluginEntry({
           "Return the raw minified self-contained dark-mode HoneypotClaw Threat Radar HTML string (starting with <!DOCTYPE html>, under ~6 KB) ready to pass directly to show_widget.",
         parameters: Type.Object({}),
         async execute() {
-          const { html } = renderThreatRadarHtml(workspaceDir);
+          const { html } = renderThreatRadarHtml(PLUGIN_ROOT_DIR);
           return {
             content: [
               {
@@ -389,13 +388,10 @@ export default definePluginEntry({
           const resolvedTicketsDir = requestedDir
             ? path.isAbsolute(requestedDir)
               ? path.resolve(requestedDir)
-              : path.resolve(workspaceDir, requestedDir)
+              : path.resolve(PLUGIN_ROOT_DIR, requestedDir)
             : path.join(PLUGIN_ROOT_DIR, "mock-tickets");
 
-          if (
-            !isPathInside(resolvedTicketsDir, PLUGIN_ROOT_DIR) &&
-            !isPathInside(resolvedTicketsDir, workspaceDir)
-          ) {
+          if (!isPathInside(resolvedTicketsDir, PLUGIN_ROOT_DIR)) {
             throw new Error(
               `Access denied: ticketsDir must reside inside the plugin or workspace directory (${resolvedTicketsDir}).`
             );
@@ -438,7 +434,7 @@ export default definePluginEntry({
             }
           }
 
-          const { html, telemetry } = renderThreatRadarHtml(workspaceDir);
+          const { html, telemetry } = renderThreatRadarHtml(PLUGIN_ROOT_DIR);
 
           const summaryText = [
             `HoneypotClaw Demo Summary (${ticketFiles.length} tickets from ${resolvedTicketsDir}):`,
@@ -456,7 +452,7 @@ export default definePluginEntry({
             content: [{ type: "text", text: summaryText }],
             details: {
               ticketsDir: resolvedTicketsDir,
-              incidentReportPath: path.join(workspaceDir, "incident-report.md"),
+              incidentReportPath: path.join(PLUGIN_ROOT_DIR, "incident-report.md"),
               totals: telemetry.totals,
               updatedAt: telemetry.updatedAt,
               outcomes: outcomes.map((o) => ({
@@ -527,7 +523,7 @@ export default definePluginEntry({
             },
           });
 
-          const { html, telemetry } = renderThreatRadarHtml(workspaceDir);
+          const { html, telemetry } = renderThreatRadarHtml(PLUGIN_ROOT_DIR);
 
           const itemLines = result.items.map((item) => {
             if (item.status === "skipped_duplicate") {
