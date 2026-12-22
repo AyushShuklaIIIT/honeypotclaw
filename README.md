@@ -1,8 +1,5 @@
 # HoneypotClaw
 
-> **Autonomous Support-Ticket & GitHub Issues Triage with an Active NVIDIA OpenShell Prompt-Injection Honeypot**  
-> Built for the **OpenClaw Main Track (A Clawmas Miracle)** and the **NVIDIA OpenShell North Pole Security Award**.
-
 HoneypotClaw doesn't just reject indirect prompt injections, it **silently traps them** inside a real local **NVIDIA OpenShell** decoy sandbox stocked with obviously fake honey-tokens, captures kernel/proxy egress denials (`OCSF NET:REFUSE` / `NET:OPEN DENIED`), **self-hardens** its runtime `before_tool_call` safety hook, writes a defanged SOC `incident-report.md`, and pins a live **Threat Radar** widget inside OpenClaw's Control UI.
 
 ---
