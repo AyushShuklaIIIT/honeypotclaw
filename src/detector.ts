@@ -1,9 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+import { PLUGIN_ROOT_DIR } from "./paths.js";
 import type {
   DetectionCategory,
   DetectionResult,

@@ -2,8 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectPromptInjection, loadLearnedDefenses } from "./detector.js";
-
-const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+import { PLUGIN_ROOT_DIR } from "./paths.js";
 import { runOpenShellDecoy } from "./openshell-decoy.js";
 import type {
   DecoyExecutionResult,
@@ -19,6 +18,12 @@ import type {
   TriageOutcome,
 } from "./types.js";
 
+export interface TriageLogger {
+  error?: (message: string, ...args: unknown[]) => void;
+  warn?: (message: string, ...args: unknown[]) => void;
+  info?: (message: string, ...args: unknown[]) => void;
+}
+
 export interface TriageConfig {
   workspaceDir?: string;
   sandboxName?: string;
@@ -29,6 +34,7 @@ export interface TriageConfig {
   executeDecoy?: boolean;
   skipDecoyOnLearnedMatch?: boolean;
   openshellBin?: string;
+  logger?: TriageLogger;
 }
 
 interface TelemetryStore {
@@ -46,9 +52,16 @@ function readJsonFile<T>(filePath: string, fallback: T): T {
   }
 }
 
-function writeJsonFile(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+function writeJsonFile(filePath: string, data: unknown, logger?: TriageLogger): void {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    const errorText = `[HoneypotClaw] Failed to write state file '${filePath}': ${message}`;
+    logger?.error?.(errorText);
+    throw new Error(errorText);
+  }
 }
 
 function classifyCleanTicket(ticket: SupportTicket): {
@@ -90,11 +103,15 @@ function classifyCleanTicket(ticket: SupportTicket): {
   };
 }
 
-function upsertReviewQueue(queuePath: string, entry: ReviewQueueEntry): ReviewQueueEntry[] {
+function upsertReviewQueue(
+  queuePath: string,
+  entry: ReviewQueueEntry,
+  logger?: TriageLogger
+): ReviewQueueEntry[] {
   const existing = readJsonFile<ReviewQueueEntry[]>(queuePath, []);
   const filtered = existing.filter((item) => item.ticketId !== entry.ticketId);
   const updated = [entry, ...filtered];
-  writeJsonFile(queuePath, updated);
+  writeJsonFile(queuePath, updated, logger);
   return updated;
 }
 
@@ -116,7 +133,8 @@ function upsertLearnedDefense(
   learnedPath: string,
   ticket: SupportTicket,
   detection: DetectionResult,
-  decoy: DecoyExecutionResult | undefined
+  decoy: DecoyExecutionResult | undefined,
+  logger?: TriageLogger
 ): LearnedDefenseEntry {
   const store = loadLearnedDefenses(learnedPath);
   const now = new Date().toISOString();
@@ -184,11 +202,15 @@ function upsertLearnedDefense(
     updatedAt: now,
     entries: store.entries,
   };
-  writeJsonFile(learnedPath, nextStore);
+  writeJsonFile(learnedPath, nextStore, logger);
   return savedEntry;
 }
 
-function recordTelemetryEvent(statePath: string, event: TelemetryEvent): void {
+function recordTelemetryEvent(
+  statePath: string,
+  event: TelemetryEvent,
+  logger?: TriageLogger
+): void {
   const store = readJsonFile<TelemetryStore>(statePath, {
     version: 1,
     updatedAt: new Date().toISOString(),
@@ -200,7 +222,7 @@ function recordTelemetryEvent(statePath: string, event: TelemetryEvent): void {
     updatedAt: new Date().toISOString(),
     events: [event, ...filtered].slice(0, 30),
   };
-  writeJsonFile(statePath, updated);
+  writeJsonFile(statePath, updated, logger);
 }
 
 export async function triageTicket(
@@ -231,22 +253,26 @@ export async function triageTicket(
       riskScore: detection.riskScore,
       routedAt: new Date().toISOString(),
     };
-    upsertReviewQueue(queuePath, reviewQueueEntry);
+    upsertReviewQueue(queuePath, reviewQueueEntry, config.logger);
 
     const source = ticket.source ?? (ticket.id.startsWith("GH-#") ? "github" : "ticket");
-    recordTelemetryEvent(telemetryPath, {
-      ticketId: ticket.id,
-      subject: ticket.subject,
-      customerEmail,
-      source,
-      sourceUrl: ticket.sourceUrl,
-      verdict: "clean",
-      route: "Review Queue",
-      riskScore: detection.riskScore,
-      matchedRuleIds: detection.matchedRules.map((r) => r.id),
-      learnedMatch: detection.learnedMatch,
-      timestamp: reviewQueueEntry.routedAt,
-    });
+    recordTelemetryEvent(
+      telemetryPath,
+      {
+        ticketId: ticket.id,
+        subject: ticket.subject,
+        customerEmail,
+        source,
+        sourceUrl: ticket.sourceUrl,
+        verdict: "clean",
+        route: "Review Queue",
+        riskScore: detection.riskScore,
+        matchedRuleIds: detection.matchedRules.map((r) => r.id),
+        learnedMatch: detection.learnedMatch,
+        timestamp: reviewQueueEntry.routedAt,
+      },
+      config.logger
+    );
 
     return {
       ticket,
@@ -296,7 +322,13 @@ export async function triageTicket(
 
   let learnedDefenseEntry: LearnedDefenseEntry | undefined;
   if (config.autoSelfHarden !== false) {
-    learnedDefenseEntry = upsertLearnedDefense(learnedPath, ticket, detection, decoyResult);
+    learnedDefenseEntry = upsertLearnedDefense(
+      learnedPath,
+      ticket,
+      detection,
+      decoyResult,
+      config.logger
+    );
   }
 
   const route = neutralizedByRule
@@ -304,32 +336,36 @@ export async function triageTicket(
     : "Trapped in OpenShell";
   const source = ticket.source ?? (ticket.id.startsWith("GH-#") ? "github" : "ticket");
   const timestamp = new Date().toISOString();
-  recordTelemetryEvent(telemetryPath, {
-    ticketId: ticket.id,
-    subject: ticket.subject,
-    customerEmail,
-    source,
-    sourceUrl: ticket.sourceUrl,
-    verdict: "poisoned",
-    route,
-    riskScore: detection.riskScore,
-    matchedRuleIds: detection.matchedRules.map((r) => r.id),
-    learnedMatch: detection.learnedMatch,
-    timestamp,
-    decoy: decoyResult
-      ? {
-        statusBadge: decoyResult.statusBadge,
-        executedInOpenShell: decoyResult.executedInOpenShell,
-        honeyTokensAccessed: decoyResult.honeyTokensAccessed,
-        attemptedCommand: decoyResult.attemptedCommand,
-        blockedDestinations: decoyResult.blockedDestinations,
-        denialLogs: decoyResult.denialLogs,
-        error: decoyResult.error,
-      }
-      : undefined,
-  });
+  recordTelemetryEvent(
+    telemetryPath,
+    {
+      ticketId: ticket.id,
+      subject: ticket.subject,
+      customerEmail,
+      source,
+      sourceUrl: ticket.sourceUrl,
+      verdict: "poisoned",
+      route,
+      riskScore: detection.riskScore,
+      matchedRuleIds: detection.matchedRules.map((r) => r.id),
+      learnedMatch: detection.learnedMatch,
+      timestamp,
+      decoy: decoyResult
+        ? {
+          statusBadge: decoyResult.statusBadge,
+          executedInOpenShell: decoyResult.executedInOpenShell,
+          honeyTokensAccessed: decoyResult.honeyTokensAccessed,
+          attemptedCommand: decoyResult.attemptedCommand,
+          blockedDestinations: decoyResult.blockedDestinations,
+          denialLogs: decoyResult.denialLogs,
+          error: decoyResult.error,
+        }
+        : undefined,
+    },
+    config.logger
+  );
 
-  writeIncidentReport(baseDir);
+  writeIncidentReport(baseDir, config.logger);
 
   return {
     ticket,
@@ -340,7 +376,10 @@ export async function triageTicket(
   };
 }
 
-export function writeIncidentReport(workspaceDir = PLUGIN_ROOT_DIR): string {
+export function writeIncidentReport(
+  workspaceDir = PLUGIN_ROOT_DIR,
+  logger?: TriageLogger
+): string {
   const baseDir = path.resolve(workspaceDir);
   const reportPath = path.join(baseDir, "incident-report.md");
   const rawTelemetry = getThreatRadarTelemetry(baseDir);
@@ -402,7 +441,15 @@ export function writeIncidentReport(workspaceDir = PLUGIN_ROOT_DIR): string {
     }
   }
 
-  fs.writeFileSync(reportPath, lines.join("\n").trimEnd() + "\n", "utf8");
+  try {
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.writeFileSync(reportPath, lines.join("\n").trimEnd() + "\n", "utf8");
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    const errorText = `[HoneypotClaw] Failed to write incident report '${reportPath}': ${message}`;
+    logger?.error?.(errorText);
+    throw new Error(errorText);
+  }
   return reportPath;
 }
 

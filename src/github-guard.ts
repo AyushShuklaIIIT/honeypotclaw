@@ -1,14 +1,13 @@
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { PLUGIN_ROOT_DIR } from "./paths.js";
 import {
   defangIocText,
   getThreatRadarTelemetry,
   triageTicket,
+  writeIncidentReport,
   type TriageConfig,
 } from "./triage.js";
 import type { SupportTicket, TriageOutcome } from "./types.js";
-
-const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const GITHUB_API_BASE = "https://api.github.com";
@@ -238,6 +237,7 @@ export async function triageGitHubIssues(
 
     const outcome = await triageTicket(ticket, {
       ...triageConfig,
+      workspaceDir,
       skipDecoyOnLearnedMatch: true,
     });
     alreadyTriagedIds.add(ticket.id);
@@ -272,6 +272,10 @@ export async function triageGitHubIssues(
       commentPosted,
       commentError,
     });
+  }
+
+  if (poisonedCount > 0) {
+    writeIncidentReport(workspaceDir, triageConfig.logger);
   }
 
   return {

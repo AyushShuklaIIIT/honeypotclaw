@@ -1,14 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { Type } from "typebox";
 import { detectPromptInjection, loadLearnedDefenses } from "./detector.js";
 import { triageGitHubIssues } from "./github-guard.js";
+import { PLUGIN_ROOT_DIR } from "./paths.js";
 import { renderThreatRadarHtml, triageTicket, type TriageConfig } from "./triage.js";
 import type { SupportTicket, TriageOutcome } from "./types.js";
-
-const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 // Safe UI, presentation, and honeypot-orchestration tools that legitimately carry
 // captured/defanged IOCs for display or triage and must never be blocked by before_tool_call.
@@ -227,7 +225,11 @@ export default definePluginEntry({
   version: "0.1.0",
 
   register(api) {
-    const baseConfig = resolvePluginConfig(api.pluginConfig);
+    const baseConfig: TriageConfig = {
+      ...resolvePluginConfig(api.pluginConfig),
+      workspaceDir: PLUGIN_ROOT_DIR,
+      logger: api.logger,
+    };
     const workspaceDir = PLUGIN_ROOT_DIR;
     const learnedPath = path.join(workspaceDir, "learned-defenses.json");
 
@@ -518,7 +520,11 @@ export default definePluginEntry({
             issueNumber: params.issueNumber,
             limit: params.limit,
             postComment: params.postComment,
-            triageConfig: baseConfig,
+            triageConfig: {
+              ...baseConfig,
+              workspaceDir: PLUGIN_ROOT_DIR,
+              logger: api.logger,
+            },
           });
 
           const { html, telemetry } = renderThreatRadarHtml(workspaceDir);

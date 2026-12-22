@@ -1,11 +1,10 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { PLUGIN_ROOT_DIR } from "./paths.js";
 import type { DecoyExecutionResult, DetectionResult } from "./types.js";
-
-const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const execFileAsync = promisify(execFile);
 
